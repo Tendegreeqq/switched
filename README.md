@@ -1,15 +1,19 @@
 # switched-tokens-bot
 
-Claims the **Daily streak** Cloud Token on https://panel.switched.cloud/tokens once per run.
+Claims the **Daily streak** Cloud Token and completes the sponsored-link tasks (Linkvertise, Cuty, AdFoc.us) on https://panel.switched.cloud/tokens once per run.
 
 ## How it works
 
 1. Opens `panel.switched.cloud/tokens` in a real headed Chromium (under Xvfb).
 2. Follows the Zaleris SSO redirect, fills the credentials, completes the Cloudflare Turnstile widget, and signs in.
-3. Reads the Daily streak card. If it is already claimed, the run exits successfully.
-4. Otherwise it POSTs the streak claim endpoint with the page CSRF token and verifies the card now shows `claimed`.
+3. Claims the Daily streak card when it is available.
+4. Reads the "Ways to earn" cards and completes every task that still has quota:
+   - **AdFoc.us** — waits out the interstitial, follows the skip link back to the panel.
+   - **Cuty** — clears the ad ladder, the inline Turnstile check, the countdown, and the final `Go` link.
+   - **Linkvertise** — opens the link, chooses the **Watch Ads** option when it is offered, clears the three ad steps, then follows the return link. Links that only offer the 60-minute wait are skipped.
+5. Re-reads the tokens page and logs the final balance.
 
-The run is idempotent: claiming twice in one day is a no-op.
+Every step is idempotent: a task that is already claimed is a no-op, and a link that does not complete is retried or skipped without failing the run.
 
 ## Repository secrets
 
@@ -28,10 +32,21 @@ Two runs per day cover the daily reset regardless of the account's timezone. Edi
 ## Reliability
 
 - Navigation retries twice; the Turnstile checkbox is clicked up to 3 times with 15s polling.
-- The claim POST retries up to 3 times on `419` (CSRF refresh), `5xx`, and network errors, then verifies the card state.
-- If the session is lost mid-claim, the bot signs in again and retries once.
+- The streak POST retries up to 3 times on `419` (CSRF refresh), `5xx`, and network errors, then verifies the card state.
+- Ad providers are processed independently: one provider failing does not stop the others.
+- Linkvertise has per-link "action walls". The bot handles the `Watch Ads` wall; `Wait 60 minutes` walls are skipped and reported.
 - The run is idempotent, so a duplicate or delayed scheduled run is harmless.
 - Missing credentials fail before the browser starts. Failures save a screenshot on the runner and exit non-zero with a clear message; screenshots are not uploaded because the repository is public.
+
+## Optional environment overrides
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PROVIDERS` | `streak,linkvertise,adfocus,cuty` | Comma-separated subset to run |
+| `MAX_LINKVERTISE` | `10` | Upper bound on Linkvertise links per run |
+| `MAX_ADFOCUS` | `4` | Upper bound on AdFoc.us links per run |
+| `MAX_CUTY` | `2` | Upper bound on Cuty links per run |
+| `CHROME_PATH` | auto | Explicit Chrome/Chromium binary |
 
 ## Run locally
 
@@ -41,7 +56,3 @@ SC_USERNAME='...' SC_PASSWORD='...' xvfb-run -a -s "-screen 0 1440x900x24" node 
 ```
 
 A display is required because the script launches a headed browser; on a desktop session `xvfb-run` can be omitted.
-
-## Scope
-
-This bot only claims the Daily streak. The sponsored-link tasks (Linkvertise, Cuty, AdFoc.us) are ad-funded flows and are intentionally left for manual completion.

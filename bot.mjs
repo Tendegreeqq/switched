@@ -8,6 +8,10 @@ const ARTIFACTS = 'artifacts';
 
 const USER = process.env.SC_USERNAME;
 const PASS = process.env.SC_PASSWORD;
+const ENABLED = (process.env.PROVIDERS || 'streak,linkvertise,adfocus,cuty').split(',').map((s) => s.trim()).filter(Boolean);
+const MAX_LINKVERTISE = Number(process.env.MAX_LINKVERTISE || 10);
+const MAX_ADFOCUS = Number(process.env.MAX_ADFOCUS || 4);
+const MAX_CUTY = Number(process.env.MAX_CUTY || 2);
 
 if (!USER || !PASS) {
   console.error('ERROR: SC_USERNAME and SC_PASSWORD are required.');
@@ -70,7 +74,10 @@ async function gotoWithRetry(url, attempts = 2) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      if (response && (response.status() >= 500 || response.status() === 403)) {
+        throw new Error(`HTTP ${response.status()}`);
+      }
       return;
     } catch (error) {
       lastError = error;
@@ -81,28 +88,28 @@ async function gotoWithRetry(url, attempts = 2) {
   throw lastError;
 }
 
-async function turnstileToken() {
-  return page.$eval('input[name="cf-turnstile-response"]', (el) => el.value).catch(() => '');
+async function turnstileToken(target = page) {
+  return target.$eval('input[name="cf-turnstile-response"]', (el) => el.value).catch(() => '');
 }
 
-async function passTurnstile() {
-  let token = await turnstileToken();
+async function passTurnstile(target = page, attempts = 3) {
+  let token = await turnstileToken(target);
   if (token) return token;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const box = await page.locator('.cf-turnstile').boundingBox().catch(() => null);
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const box = await target.locator('.cf-turnstile').boundingBox().catch(() => null);
     if (box) {
       const x = box.x + 25;
       const y = box.y + box.height / 2;
-      await page.mouse.click(x, y).catch(() => {});
+      await target.mouse.click(x, y).catch(() => {});
       console.log(`Turnstile attempt ${attempt + 1}: clicked checkbox area (${Math.round(x)}, ${Math.round(y)})`);
     } else {
       console.log(`Turnstile attempt ${attempt + 1}: widget not found`);
     }
 
     for (let i = 0; i < 10; i++) {
-      await page.waitForTimeout(1500);
-      token = await turnstileToken();
+      await target.waitForTimeout(1500);
+      token = await turnstileToken(target);
       if (token) return token;
     }
   }
@@ -111,14 +118,18 @@ async function passTurnstile() {
 
 async function login() {
   await gotoWithRetry(TOKENS_URL);
-  await page.waitForTimeout(2500);
 
-  if (hostIs(page.url(), 'panel.switched.cloud')) {
+  const pageState = await Promise.race([
+    page.locator('#login').waitFor({ state: 'visible', timeout: 45000 }).then(() => 'login'),
+    page.locator('.ph-eco-card').first().waitFor({ state: 'visible', timeout: 45000 }).then(() => 'tokens'),
+  ]).catch(() => null);
+
+  if (pageState === 'tokens') {
     console.log('Session already active.');
     return;
   }
 
-  if (!(await page.locator('#login').count())) {
+  if (pageState !== 'login') {
     await screenshot('login-form-missing.png');
     throw new Error(`Login form not found at ${page.url()}`);
   }
@@ -152,11 +163,28 @@ async function login() {
   console.log('Login successful.');
 }
 
+async function loadTokensPage(timeout = 20000) {
+  try {
+    await gotoWithRetry(TOKENS_URL);
+  } catch {
+    return false;
+  }
+
+  try {
+    await Promise.race([
+      page.locator('.ph-eco-card').first().waitFor({ state: 'visible', timeout }),
+      page.locator('#login').waitFor({ state: 'visible', timeout }).then(() => {
+        throw new Error('login-page');
+      }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function ensureTokensPage() {
-  await gotoWithRetry(TOKENS_URL);
-  await page.waitForTimeout(1200);
-  const visible = await page.locator('.ph-eco-card').first().isVisible().catch(() => false);
-  if (!visible) {
+  if (!(await loadTokensPage())) {
     await screenshot('unexpected-page.png');
     throw new Error('Tokens page did not render the expected content.');
   }
@@ -169,8 +197,10 @@ async function readState() {
       (card) => card.querySelector('.ph-eco-title')?.textContent.trim() === 'Daily streak',
     );
     const balance = document.querySelector('.ph-eco-value')?.textContent.trim() || '';
+    const saved = document.body.innerText.match(/([\d.]+) of a Cloud Token saved/i);
     return {
       balance,
+      saved: saved ? saved[1] : '',
       streak: streakCard?.innerText || '',
       hasStreak: Boolean(streakCard),
     };
@@ -190,7 +220,10 @@ async function postClaim() {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const html = await page.content();
     const csrf = (html.match(/name="csrf-token" content="([^"]+)"/) || [])[1];
-    if (!csrf) throw new Error('CSRF token not found on the tokens page.');
+    if (!csrf) {
+      last = { status: 0, toast: 'missing csrf', onPanel: false };
+      return last;
+    }
 
     let response;
     try {
@@ -240,7 +273,7 @@ async function claimDailyStreak() {
       throw new Error('Daily streak card not found on the tokens page.');
     }
 
-    console.log(`Balance: ${before.balance || 'unknown'}`);
+    console.log(`Balance: ${before.balance || 'unknown'}${before.saved ? ` (+${before.saved} saved)` : ''}`);
     console.log(`Streak: ${before.streak.replace(/\s+/g, ' ').trim().slice(0, 180)}`);
 
     if (before.claimed) {
@@ -257,7 +290,7 @@ async function claimDailyStreak() {
 
     await ensureTokensPage();
     const after = await readState();
-    console.log(`Balance after: ${after.balance || 'unknown'}`);
+    console.log(`Balance after: ${after.balance || 'unknown'}${after.saved ? ` (+${after.saved} saved)` : ''}`);
     console.log(`Streak after: ${after.streak.replace(/\s+/g, ' ').trim().slice(0, 180)}`);
 
     if (after.claimed) {
@@ -277,16 +310,428 @@ async function claimDailyStreak() {
   throw new Error('Claim failed after retry.');
 }
 
+async function readProvider(provider) {
+  const info = await page.evaluate((name) => {
+    const row = [...document.querySelectorAll('.ph-earn-row')].find((r) => {
+      const t = r.querySelector('.ph-eco-title')?.textContent.trim();
+      return t === name;
+    });
+    if (!row) return null;
+    const text = row.innerText;
+    const m = text.match(/(\d+)\s+of\s+(\d+)\s+today/i);
+    const tomorrow = /come back tomorrow/i.test(text);
+    const cta = row.querySelector('button[type="submit"], a');
+    return {
+      text: text.replace(/\s+/g, ' ').trim(),
+      done: m ? Number(m[1]) : tomorrow ? -1 : 0,
+      total: m ? Number(m[2]) : 0,
+      hasCta: Boolean(cta),
+    };
+  }, provider);
+  return info;
+}
+
+function providerRemaining(info, max) {
+  if (!info) return 0;
+  if (!info.hasCta || info.done < 0) return 0;
+  if (info.total > 0) return Math.min(info.total - info.done, max);
+  return info.hasCta ? max : 0;
+}
+
+function closeExtraPages(keep = new Set([page])) {
+  const closed = [];
+  for (const p of context.pages()) {
+    if (p.isClosed() || keep.has(p)) continue;
+    closed.push(p.url());
+    p.close().catch(() => {});
+  }
+  if (closed.length) console.log(`Closed ${closed.length} extra tab(s).`);
+}
+
+async function earnAdfocus() {
+  const name = 'AdFoc.us';
+  let awarded = 0;
+  for (let round = 0; round < MAX_ADFOCUS; round++) {
+    await ensureTokensPage();
+    const before = await readProvider(name);
+    const remaining = providerRemaining(before, MAX_ADFOCUS);
+    console.log(`[adfocus] round ${round + 1}: ${before ? before.text : 'row missing'}`);
+    if (!remaining) break;
+
+    const row = page.locator('.ph-earn-row').filter({ hasText: name }).first();
+    const form = row.locator('form[action*="/tokens/earn"]').first();
+    if (!(await form.count())) {
+      console.log('[adfocus] no earn form; stopping.');
+      break;
+    }
+
+    try {
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
+        form.locator('button[type="submit"]').click(),
+      ]);
+      await page.waitForTimeout(2500);
+      console.log(`[adfocus] ad page: ${page.url().slice(0, 100)}`);
+
+      const skip = page.locator('#showSkip a.skip').first();
+      await skip.waitFor({ state: 'attached', timeout: 30000 }).catch(() => {});
+      let visible = false;
+      for (let i = 0; i < 30; i++) {
+        visible = await skip.isVisible().catch(() => false);
+        if (visible) break;
+        await page.waitForTimeout(1000);
+      }
+      if (!visible) {
+        await screenshot('adfocus-skip-missing.png');
+        console.log('[adfocus] skip link did not become visible.');
+        break;
+      }
+
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
+        skip.click({ timeout: 10000 }).catch(() => {}),
+      ]);
+      await page.waitForTimeout(2500);
+      console.log(`[adfocus] back at: ${page.url().slice(0, 100)}`);
+
+      await ensureTokensPage();
+      const after = await readProvider(name);
+      console.log(`[adfocus] after: ${after ? after.text : 'row missing'}`);
+      if (after && before && after.done > before.done) {
+        awarded++;
+        continue;
+      }
+      console.log('[adfocus] completion not reflected; retrying once.');
+      await page.waitForTimeout(3000);
+    } catch (error) {
+      console.log(`[adfocus] attempt failed: ${error.message.split('\n')[0]}`);
+      break;
+    }
+  }
+  return awarded;
+}
+
+async function handleInlineTurnstile(target, label) {
+  if (!(await target.locator('.cf-turnstile, input[name="cf-turnstile-response"]').count())) return false;
+  console.log(`[${label}] Turnstile widget present; solving.`);
+  const token = await passTurnstile(target, 3);
+  console.log(`[${label}] Turnstile token: ${token ? 'yes' : 'no'}`);
+  return Boolean(token);
+}
+
+async function earnCuty() {
+  const name = 'Cuty';
+  let awarded = 0;
+  for (let round = 0; round < MAX_CUTY; round++) {
+    await ensureTokensPage();
+    const before = await readProvider(name);
+    const remaining = providerRemaining(before, MAX_CUTY);
+    console.log(`[cuty] round ${round + 1}: ${before ? before.text : 'row missing'}`);
+    if (!remaining) break;
+
+    const row = page.locator('.ph-earn-row').filter({ hasText: name }).first();
+    const form = row.locator('form[action*="/tokens/earn"]').first();
+    if (!(await form.count())) {
+      console.log('[cuty] no earn form; stopping.');
+      break;
+    }
+
+    try {
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
+        form.locator('button[type="submit"]').click(),
+      ]);
+      await page.waitForTimeout(3000);
+      console.log(`[cuty] step 1: ${page.url().slice(0, 100)}`);
+
+      const submit = page.locator('#submit-button').first();
+      let clicked = false;
+      for (let i = 0; i < 40; i++) {
+        const enabled = await submit.isEnabled().catch(() => false);
+        const label = (await submit.innerText().catch(() => '')).trim();
+        if (enabled && /continue/i.test(label)) {
+          await submit.click().catch(() => {});
+          clicked = true;
+          console.log(`[cuty] clicked first Continue after ${i}s`);
+          break;
+        }
+        await page.waitForTimeout(1000);
+      }
+      if (!clicked) {
+        const fallback = page.locator('button:has-text("Continue")').first();
+        if (await fallback.count()) {
+          await fallback.click().catch(() => {});
+          clicked = true;
+          console.log('[cuty] clicked fallback Continue');
+        }
+      }
+      if (!clicked) {
+        await screenshot('cuty-no-continue.png');
+        console.log('[cuty] continue button never released.');
+        break;
+      }
+
+      await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await page.waitForTimeout(2500);
+      console.log(`[cuty] step 2: ${page.url().slice(0, 100)}`);
+
+      await handleInlineTurnstile(page, 'cuty');
+      const robot = page.locator('button:has-text("I am not a robot"), button:has-text("Verify")').first();
+      if (await robot.count()) {
+        await robot.click().catch(() => {});
+        console.log('[cuty] clicked robot button');
+        await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await page.waitForTimeout(2000);
+      }
+
+      let goClicked = false;
+      for (let i = 0; i < 30; i++) {
+        const go = page.locator('a:has-text("Go"), button:has-text("Go"), #submit-button').filter({ hasText: /Go/i }).first();
+        if (await go.count()) {
+          await go.click().catch(() => {});
+          goClicked = true;
+          console.log(`[cuty] clicked Go after ${i}s`);
+          break;
+        }
+        await page.waitForTimeout(1000);
+      }
+      if (!goClicked) {
+        const anyGo = page.getByText(/Go\s*->?/i).first();
+        if (await anyGo.count()) {
+          await anyGo.click().catch(() => {});
+          goClicked = true;
+          console.log('[cuty] clicked Go fallback');
+        }
+      }
+      if (!goClicked) {
+        await screenshot('cuty-no-go.png');
+        console.log('[cuty] Go button not found.');
+        break;
+      }
+
+      await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await page.waitForTimeout(2500);
+      console.log(`[cuty] final: ${page.url().slice(0, 100)}`);
+
+      await ensureTokensPage();
+      const after = await readProvider(name);
+      console.log(`[cuty] after: ${after ? after.text : 'row missing'}`);
+      if (after && before && after.done > before.done) {
+        awarded++;
+        continue;
+      }
+      console.log('[cuty] completion not reflected.');
+    } catch (error) {
+      console.log(`[cuty] attempt failed: ${error.message.split('\n')[0]}`);
+      break;
+    }
+  }
+  return awarded;
+}
+
+function newestPage(predicate) {
+  const pages = context.pages().filter((p) => !p.isClosed());
+  for (let i = pages.length - 1; i >= 0; i--) {
+    if (predicate(pages[i])) return pages[i];
+  }
+  return null;
+}
+
+async function clickText(target, regex) {
+  return target.evaluate(({ source, flags }) => {
+    const rx = new RegExp(source, flags);
+    const els = [...document.querySelectorAll('button,a,[role="button"]')].filter((e) => {
+      const r = e.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const el = els.find((e) => rx.test((e.innerText || '').trim()));
+    if (!el) return false;
+    el.click();
+    return true;
+  }, { source: regex.source, flags: regex.flags });
+}
+
+async function earnLinkvertise() {
+  let awarded = 0;
+  for (let round = 0; round < MAX_LINKVERTISE; round++) {
+    await ensureTokensPage();
+    const before = await readProvider('Linkvertise');
+    const remaining = providerRemaining(before, MAX_LINKVERTISE);
+    console.log(`[linkvertise] round ${round + 1}: ${before ? before.text : 'row missing'}`);
+    if (!remaining) break;
+
+    let flow = null;
+    try {
+      const row = page.locator('.ph-earn-row').filter({ hasText: 'Linkvertise' }).first();
+      const [popup] = await Promise.all([
+        context.waitForEvent('page', { timeout: 30000 }).catch(() => null),
+        row.locator('a').first().click(),
+      ]);
+      await page.waitForTimeout(5000);
+      const opener = popup || newestPage((p) => p.url().includes('linkvertise.com'));
+      if (!opener) {
+        console.log('[linkvertise] no Linkvertise tab opened.');
+        break;
+      }
+      await opener.waitForLoadState('domcontentloaded').catch(() => {});
+      await opener.waitForTimeout(2000);
+
+      const access = await clickText(opener, /^get access$/i);
+      console.log(`[linkvertise] get access clicked: ${access}`);
+      await page.waitForTimeout(8000);
+
+      flow = newestPage((p) => p.url().includes('linkvertise.com/access/1151676/') || p.url().includes('linkvertise.com/1151676/'));
+      if (!flow) {
+        flow = opener.isClosed() ? newestPage((p) => p.url().includes('linkvertise.com')) : opener;
+      }
+      if (!flow) {
+        console.log('[linkvertise] flow tab lost.');
+        break;
+      }
+      console.log(`[linkvertise] flow: ${flow.url().slice(0, 120)}`);
+      await flow.waitForTimeout(1500);
+
+      const plans = await flow.evaluate(() => {
+        const opts = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')];
+        return opts.map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim());
+      }).catch(() => []);
+      console.log(`[linkvertise] plans: ${JSON.stringify(plans)}`);
+
+      if (!plans.some((p) => /watch ads/i.test(p))) {
+        console.log('[linkvertise] no Watch Ads offer right now; skipping this link.');
+        closeExtraPages(new Set([page]));
+        await page.waitForTimeout(1000);
+        break;
+      }
+
+      await flow.evaluate(() => {
+        const el = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].find((e) => /watch ads/i.test(e.innerText));
+        if (el) el.click();
+      });
+      await flow.waitForTimeout(800);
+      await flow.evaluate(() => document.querySelector('[data-testid="action-wall-continue-action-btn"]')?.click());
+      console.log('[linkvertise] ad wall started.');
+      await flow.waitForTimeout(5000);
+
+      let reachedPanel = false;
+      let adNumber = 1;
+      while (adNumber <= 3) {
+        if (flow.isClosed()) {
+          flow = newestPage((p) => p.url().includes('panel.switched.cloud')) || flow;
+          reachedPanel = Boolean(flow && !flow.isClosed() && flow.url().includes('panel.switched.cloud'));
+          if (reachedPanel) break;
+          console.log('[linkvertise] flow tab closed unexpectedly.');
+          break;
+        }
+        console.log(`[linkvertise] ad ${adNumber}/3`);
+        await clickText(flow, /^learn more$/i);
+        const waitStart = Date.now();
+        let advanced = false;
+        while (Date.now() - waitStart < 130000) {
+          await flow.waitForTimeout(4000);
+          if (flow.isClosed()) break;
+          const state = await flow.evaluate(() => ({
+            text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 500),
+            url: location.href,
+            btns: [...document.querySelectorAll('button,a')].filter((e) => {
+              const r = e.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            }).map((e) => (e.innerText || '').trim()).filter(Boolean),
+          })).catch(() => null);
+          if (!state) continue;
+          if (state.url.includes('panel.switched.cloud')) {
+            reachedPanel = true;
+            break;
+          }
+          const cont = state.btns.find((b) => /^continue$/i.test(b));
+          const getLink = state.btns.find((b) => /get link|open link|claim/i.test(b));
+          console.log(`[linkvertise] +${Math.round((Date.now() - waitStart) / 1000)}s ${state.text.slice(0, 180)}`);
+          if (getLink) {
+            console.log(`[linkvertise] clicking ${getLink}`);
+            await clickText(flow, new RegExp(`^${getLink}$`, 'i'));
+            await flow.waitForTimeout(6000);
+            advanced = true;
+            break;
+          }
+          if (cont && /\/3/.test(state.text)) {
+            console.log('[linkvertise] clicking Continue');
+            await clickText(flow, /^continue$/i);
+            await flow.waitForTimeout(6000);
+            advanced = true;
+            break;
+          }
+          if (Date.now() - waitStart > 20000 && Date.now() - waitStart < 30000) {
+            await clickText(flow, /^learn more$/i);
+          }
+        }
+        if (reachedPanel) break;
+        if (!advanced) {
+          console.log('[linkvertise] ad did not advance.');
+          break;
+        }
+        adNumber++;
+        closeExtraPages(new Set([page, flow]));
+      }
+
+      if (!reachedPanel) {
+        const panelTab = newestPage((p) => p.url().includes('panel.switched.cloud/tokens'));
+        if (panelTab) reachedPanel = true;
+      }
+      closeExtraPages(new Set([page]));
+      await page.waitForTimeout(2000);
+      await ensureTokensPage();
+      const after = await readProvider('Linkvertise');
+      console.log(`[linkvertise] after: ${after ? after.text : 'row missing'}`);
+      if (after && before && after.done > before.done) {
+        awarded++;
+        console.log('[linkvertise] awarded.');
+      } else {
+        console.log('[linkvertise] completion not reflected.');
+      }
+    } catch (error) {
+      console.log(`[linkvertise] attempt failed: ${error.message.split('\n')[0]}`);
+      closeExtraPages(new Set([page]));
+      break;
+    }
+  }
+  return awarded;
+}
+
 let exitCode = 0;
+const results = {};
 try {
   await login();
-  const outcome = await claimDailyStreak();
-  console.log(`RESULT: ${outcome.result}`);
+
+  if (ENABLED.includes('streak')) {
+    const outcome = await claimDailyStreak();
+    console.log(`RESULT streak: ${outcome.result}`);
+    results.streak = outcome.result;
+  }
+
+  if (ENABLED.includes('adfocus')) {
+    results.adfocus = await earnAdfocus();
+    console.log(`RESULT adfocus: ${results.adfocus} awarded`);
+  }
+
+  if (ENABLED.includes('cuty')) {
+    results.cuty = await earnCuty();
+    console.log(`RESULT cuty: ${results.cuty} awarded`);
+  }
+
+  if (ENABLED.includes('linkvertise')) {
+    results.linkvertise = await earnLinkvertise();
+    console.log(`RESULT linkvertise: ${results.linkvertise} awarded`);
+  }
+
+  await ensureTokensPage();
+  const finalState = await readState();
+  console.log(`FINAL balance: ${finalState.balance}${finalState.saved ? ` (+${finalState.saved} saved)` : ''}`);
 } catch (error) {
   exitCode = 1;
   console.error(`ERROR: ${error.message}`);
   await screenshot('failure.png');
 } finally {
+  console.log(`SUMMARY ${JSON.stringify(results)}`);
   console.log(`Elapsed: ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
   await browser.close().catch(() => {});
   process.exit(exitCode);
