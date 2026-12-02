@@ -12,6 +12,7 @@ const ENABLED = (process.env.PROVIDERS || 'streak,linkvertise,adfocus,cuty').spl
 const MAX_LINKVERTISE = Number(process.env.MAX_LINKVERTISE || 10);
 const MAX_ADFOCUS = Number(process.env.MAX_ADFOCUS || 4);
 const MAX_CUTY = Number(process.env.MAX_CUTY || 2);
+const LINKVERTISE_WAIT_MIN = Number(process.env.LINKVERTISE_WAIT_MIN || 65);
 
 if (!USER || !PASS) {
   console.error('ERROR: SC_USERNAME and SC_PASSWORD are required.');
@@ -582,53 +583,153 @@ async function earnLinkvertise() {
       console.log(`[linkvertise] get access clicked: ${access}`);
       await page.waitForTimeout(8000);
 
-      flow = newestPage((p) => p.url().includes('linkvertise.com/access/1151676/') || p.url().includes('linkvertise.com/1151676/'));
-      if (!flow) {
-        flow = opener.isClosed() ? newestPage((p) => p.url().includes('linkvertise.com')) : opener;
-      }
-      if (!flow) {
-        console.log('[linkvertise] flow tab lost.');
-        break;
-      }
-      console.log(`[linkvertise] flow: ${flow.url().slice(0, 120)}`);
-      await flow.waitForTimeout(1500);
-
+      flow = null;
       let plans = [];
-      for (let i = 0; i < 20; i++) {
-        plans = await flow.evaluate(() => {
-          const opts = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')];
-          return opts.map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim());
-        }).catch(() => []);
-        if (plans.length) break;
-        await flow.waitForTimeout(1000);
+      let planText = '';
+      let adWallDetected = false;
+      for (let i = 0; i < 30 && !flow; i++) {
+        const pagesNow = context.pages().filter((p) => !p.isClosed() && p.url().includes('linkvertise.com'));
+        for (const candidate of pagesNow) {
+          const info = await candidate.evaluate(() => ({
+            plans: [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()),
+            text: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 400),
+          })).catch(() => null);
+          if (!info) continue;
+          if (/Ad\s*\|?\s*\d\/3/i.test(info.text) && /View|Complete|Done/i.test(info.text)) {
+            flow = candidate;
+            plans = ['Watch Ads'];
+            planText = info.text;
+            adWallDetected = true;
+            console.log(`[linkvertise] resumed ad wall: ${candidate.url().slice(0, 100)}`);
+            console.log(`[linkvertise] wall text: ${info.text.slice(0, 220)}`);
+            break;
+          }
+          if (info.plans.length) {
+            flow = candidate;
+            plans = info.plans;
+            planText = info.text;
+            console.log(`[linkvertise] plan page: ${candidate.url().slice(0, 100)}`);
+            console.log(`[linkvertise] plan text: ${info.text.slice(0, 220)}`);
+            break;
+          }
+          if (/watch ads/i.test(info.text) || /wait\s+\d+:\d+/i.test(info.text)) {
+            flow = candidate;
+            plans = [/watch ads/i.test(info.text) ? 'Watch Ads' : 'Wait'];
+            planText = info.text;
+            console.log(`[linkvertise] plan page (text-only): ${candidate.url().slice(0, 100)}`);
+            console.log(`[linkvertise] plan text: ${info.text.slice(0, 220)}`);
+            break;
+          }
+        }
+        if (!flow) await page.waitForTimeout(1000);
+      }
+      if (!flow) {
+        console.log('[linkvertise] plan page not found; pages:');
+        for (const p of context.pages()) {
+          if (p.isClosed()) continue;
+          const t = await p.evaluate(() => (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 160)).catch(() => '');
+          console.log(`  ${p.url().slice(0, 100)} :: ${t}`);
+        }
+        closeExtraPages(new Set([page]));
+        break;
       }
       console.log(`[linkvertise] plans: ${JSON.stringify(plans)}`);
 
       if (!plans.some((p) => /watch ads/i.test(p))) {
-        console.log('[linkvertise] no Watch Ads offer right now; skipping this link.');
-        closeExtraPages(new Set([page]));
-        await page.waitForTimeout(1000);
-        break;
+        const waitMatch = planText.match(/wait\s+(\d+):(\d+)/i);
+        const waitSec = waitMatch ? Number(waitMatch[1]) * 60 + Number(waitMatch[2]) : Infinity;
+        if (LINKVERTISE_WAIT_MIN > 0 && Number.isFinite(waitSec) && waitSec <= LINKVERTISE_WAIT_MIN * 60 + 60) {
+          console.log(`[linkvertise] only a ${waitMatch[1]}:${waitMatch[2]} wait is offered; waiting for the free option (max ${LINKVERTISE_WAIT_MIN}m)`);
+          const waitStart = Date.now();
+          let ready = false;
+          while (Date.now() - waitStart < waitSec * 1000 + 180000) {
+            await page.waitForTimeout(15000);
+            const pagesNow = context.pages().filter((p) => !p.isClosed() && p.url().includes('linkvertise.com'));
+            for (const candidate of pagesNow) {
+              const info = await candidate.evaluate(() => ({
+                plans: [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()),
+                text: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 400),
+              })).catch(() => null);
+              if (!info) continue;
+              if (info.plans.some((p) => /watch ads/i.test(p)) || /watch ads/i.test(info.text)) {
+                flow = candidate;
+                plans = info.plans.length ? info.plans : ['Watch Ads'];
+                planText = info.text;
+                ready = true;
+                console.log(`[linkvertise] wait unlocked a free option; plans: ${JSON.stringify(plans)}`);
+                break;
+              }
+            }
+            if (ready) break;
+            console.log(`[linkvertise] still waiting (${Math.round((Date.now() - waitStart) / 1000)}s)`);
+          }
+          if (!ready) {
+            console.log('[linkvertise] the wait did not unlock a free option; skipping this link.');
+            closeExtraPages(new Set([page]));
+            await page.waitForTimeout(1000);
+            break;
+          }
+        } else {
+          console.log(`[linkvertise] no Watch Ads offer right now (wait ${waitMatch ? `${waitMatch[1]}:${waitMatch[2]}` : 'unknown'}); skipping this link.`);
+          closeExtraPages(new Set([page]));
+          await page.waitForTimeout(1000);
+          break;
+        }
       }
 
-      await flow.evaluate(() => {
-        const el = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].find((e) => /watch ads/i.test(e.innerText));
-        if (el) el.click();
-      });
-      await flow.waitForTimeout(800);
-      await flow.evaluate(() => document.querySelector('[data-testid="action-wall-continue-action-btn"]')?.click());
-      console.log('[linkvertise] ad wall started.');
-      await flow.waitForTimeout(5000);
+      if (!adWallDetected) {
+        const selectedPlan = await flow.evaluate(() => {
+          const el = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].find((e) => /watch ads/i.test(e.innerText));
+          if (el) {
+            el.click();
+            return 'plan-option';
+          }
+          const node = [...document.querySelectorAll('*')].find((e) => e.children.length === 0 && /^watch ads$/i.test((e.textContent || '').trim()));
+          if (node) {
+            let t = node;
+            for (let i = 0; i < 5 && t; i++) {
+              if (t.tagName === 'BUTTON' || t.tagName === 'A' || getComputedStyle(t).cursor === 'pointer') break;
+              t = t.parentElement;
+            }
+            if (t) {
+              t.click();
+              return 'watch-ads-text';
+            }
+          }
+          return null;
+        });
+        console.log(`[linkvertise] selected plan: ${selectedPlan}`);
+        await flow.waitForTimeout(800);
+        await flow.evaluate(() => document.querySelector('[data-testid="action-wall-continue-action-btn"]')?.click());
+        console.log('[linkvertise] ad wall started.');
+        await flow.waitForTimeout(5000);
+      } else {
+        console.log('[linkvertise] continuing the existing ad wall.');
+      }
 
       let reachedPanel = false;
       let adNumber = 1;
+      const wallMatch = planText.match(/Ad\s*\|?\s*(\d)\/3/i);
+      if (wallMatch) {
+        adNumber = Math.max(1, Number(wallMatch[1]));
+        console.log(`[linkvertise] resuming at ad ${adNumber}/3.`);
+      }
       while (adNumber <= 3) {
-        if (flow.isClosed()) {
-          flow = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud')) || flow;
-          reachedPanel = Boolean(flow && !flow.isClosed() && flow.url().includes('panel.switched.cloud'));
-          if (reachedPanel) break;
-          console.log('[linkvertise] flow tab closed unexpectedly.');
-          break;
+        if (!flow || flow.isClosed()) {
+          let next = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud'));
+          if (next) {
+            reachedPanel = true;
+            flow = next;
+            break;
+          }
+          next = newestPage((p) => p.url().includes('linkvertise.com'));
+          if (next) {
+            console.log(`[linkvertise] adopting new Linkvertise tab: ${next.url().slice(0, 100)}`);
+            flow = next;
+          } else {
+            console.log('[linkvertise] flow tab closed unexpectedly.');
+            break;
+          }
         }
         console.log(`[linkvertise] ad ${adNumber}/3`);
         let learnMore = false;
@@ -657,7 +758,7 @@ async function earnLinkvertise() {
             break;
           }
           const cont = state.btns.find((b) => /^continue$/i.test(b));
-          const getLink = state.btns.find((b) => /get link|open link|claim/i.test(b));
+          const getLink = state.btns.find((b) => /get link|open link|claim|open here/i.test(b));
           console.log(`[linkvertise] +${Math.round((Date.now() - waitStart) / 1000)}s ${state.text.slice(0, 180)}`);
           if (getLink) {
             console.log(`[linkvertise] clicking ${getLink}`);
@@ -683,6 +784,26 @@ async function earnLinkvertise() {
           break;
         }
         adNumber++;
+        if (!flow || flow.isClosed()) {
+          let adopted = null;
+          for (let i = 0; i < 10 && !adopted; i++) {
+            adopted = newestPage((p) => p.url().includes('linkvertise.com'));
+            if (!adopted) await page.waitForTimeout(1000);
+          }
+          if (adopted) {
+            console.log(`[linkvertise] adopted new Linkvertise tab: ${adopted.url().slice(0, 100)}`);
+            flow = adopted;
+          } else {
+            const panelTab = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud'));
+            if (panelTab) {
+              reachedPanel = true;
+              console.log('[linkvertise] new panel tab found after ad.');
+              break;
+            }
+            console.log('[linkvertise] flow tab lost after Continue.');
+            break;
+          }
+        }
         closeExtraPages(new Set([page, flow]));
       }
 
@@ -724,7 +845,7 @@ async function earnLinkvertise() {
             reachedPanel = true;
             break;
           }
-          const action = finalState.btns.find((b) => /^(get link|open link|continue|access link|claim)$/i.test(b));
+          const action = finalState.btns.find((b) => /^(get link|open link|continue|access link|claim|open here)$/i.test(b));
           if (action) {
             console.log(`[linkvertise] clicking final ${action}`);
             await clickText(flow, new RegExp(`^${action}$`, 'i'));

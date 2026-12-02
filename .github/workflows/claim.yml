@@ -16,7 +16,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
 
@@ -42,4 +42,5 @@ jobs:
         env:
           SC_USERNAME: ${{ secrets.SC_USERNAME }}
           SC_PASSWORD: ${{ secrets.SC_PASSWORD }}
+          LINKVERTISE_WAIT_MIN: '65'
         run: xvfb-run -a -s "-screen 0 1440x900x24" node bot.mjs
