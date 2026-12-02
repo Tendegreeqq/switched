@@ -25,6 +25,14 @@ Credentials are read from the environment and never written to disk or logs.
 `.github/workflows/claim.yml` runs at `00:07` and `12:07` UTC every day, plus manual `workflow_dispatch`.
 Two runs per day cover the daily reset regardless of the account's timezone. Edit the `cron` entries to change the timing.
 
+## Reliability
+
+- Navigation retries twice; the Turnstile checkbox is clicked up to 3 times with 15s polling.
+- The claim POST retries up to 3 times on `419` (CSRF refresh), `5xx`, and network errors, then verifies the card state.
+- If the session is lost mid-claim, the bot signs in again and retries once.
+- The run is idempotent, so a duplicate or delayed scheduled run is harmless.
+- Missing credentials fail before the browser starts. Failures upload a screenshot artifact for diagnosis.
+
 ## Run locally
 
 ```bash
