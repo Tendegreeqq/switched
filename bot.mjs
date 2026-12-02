@@ -624,7 +624,7 @@ async function earnLinkvertise() {
       let adNumber = 1;
       while (adNumber <= 3) {
         if (flow.isClosed()) {
-          flow = newestPage((p) => p.url().includes('panel.switched.cloud')) || flow;
+          flow = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud')) || flow;
           reachedPanel = Boolean(flow && !flow.isClosed() && flow.url().includes('panel.switched.cloud'));
           if (reachedPanel) break;
           console.log('[linkvertise] flow tab closed unexpectedly.');
@@ -689,7 +689,7 @@ async function earnLinkvertise() {
       if (!reachedPanel) {
         console.log('[linkvertise] final handoff');
         for (let i = 0; i < 15; i++) {
-          const panelTab = newestPage((p) => p.url().includes('panel.switched.cloud'));
+          const panelTab = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud'));
           if (panelTab) {
             console.log(`[linkvertise] panel tab found: ${panelTab.url().slice(0, 100)}`);
             reachedPanel = true;
@@ -718,6 +718,8 @@ async function earnLinkvertise() {
           }).catch(() => null);
           if (!finalState) continue;
           console.log(`[linkvertise] final +${i * 4}s ${finalState.text.slice(0, 160)}`);
+          console.log(`[linkvertise] final buttons: ${JSON.stringify(finalState.btns.slice(-12))}`);
+          console.log(`[linkvertise] final hrefs: ${JSON.stringify(finalState.hrefs.slice(-8).map((h) => h.slice(0, 110)))}`);
           if (finalState.url.includes('panel.switched.cloud')) {
             reachedPanel = true;
             break;
@@ -742,7 +744,7 @@ async function earnLinkvertise() {
 
       // Give the callback time to land before closing the flow tab.
       await page.waitForTimeout(3000);
-      const panelTab = newestPage((p) => p.url().includes('panel.switched.cloud/tokens'));
+      const panelTab = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud/tokens'));
       if (panelTab) reachedPanel = true;
       closeExtraPages(new Set([page]));
       await page.waitForTimeout(2000);
