@@ -342,10 +342,12 @@ function closeExtraPages(keep = new Set([page])) {
   const closed = [];
   for (const p of context.pages()) {
     if (p.isClosed() || keep.has(p)) continue;
-    closed.push(p.url());
+    const url = p.url();
+    if (url.includes('panel.switched.cloud') || url.includes('linkvertise.com')) continue;
+    closed.push(url);
     p.close().catch(() => {});
   }
-  if (closed.length) console.log(`Closed ${closed.length} extra tab(s).`);
+  if (closed.length) console.log(`Closed ${closed.length} ad tab(s).`);
 }
 
 async function earnAdfocus() {
@@ -591,10 +593,15 @@ async function earnLinkvertise() {
       console.log(`[linkvertise] flow: ${flow.url().slice(0, 120)}`);
       await flow.waitForTimeout(1500);
 
-      const plans = await flow.evaluate(() => {
-        const opts = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')];
-        return opts.map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim());
-      }).catch(() => []);
+      let plans = [];
+      for (let i = 0; i < 20; i++) {
+        plans = await flow.evaluate(() => {
+          const opts = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')];
+          return opts.map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim());
+        }).catch(() => []);
+        if (plans.length) break;
+        await flow.waitForTimeout(1000);
+      }
       console.log(`[linkvertise] plans: ${JSON.stringify(plans)}`);
 
       if (!plans.some((p) => /watch ads/i.test(p))) {
@@ -624,7 +631,13 @@ async function earnLinkvertise() {
           break;
         }
         console.log(`[linkvertise] ad ${adNumber}/3`);
-        await clickText(flow, /^learn more$/i);
+        let learnMore = false;
+        for (let i = 0; i < 30; i++) {
+          learnMore = await clickText(flow, /^learn more$/i);
+          if (learnMore) break;
+          await flow.waitForTimeout(1000);
+        }
+        console.log(`[linkvertise] learn more: ${learnMore}`);
         const waitStart = Date.now();
         let advanced = false;
         while (Date.now() - waitStart < 130000) {
@@ -674,9 +687,63 @@ async function earnLinkvertise() {
       }
 
       if (!reachedPanel) {
-        const panelTab = newestPage((p) => p.url().includes('panel.switched.cloud/tokens'));
-        if (panelTab) reachedPanel = true;
+        console.log('[linkvertise] final handoff');
+        for (let i = 0; i < 15; i++) {
+          const panelTab = newestPage((p) => p.url().includes('panel.switched.cloud'));
+          if (panelTab) {
+            console.log(`[linkvertise] panel tab found: ${panelTab.url().slice(0, 100)}`);
+            reachedPanel = true;
+            break;
+          }
+          if (!flow || flow.isClosed()) {
+            const next = newestPage((p) => p.url().includes('linkvertise.com'));
+            if (!next) {
+              console.log('[linkvertise] no Linkvertise tab left.');
+              break;
+            }
+            flow = next;
+          }
+          const finalState = await flow.evaluate(() => {
+            const btns = [...document.querySelectorAll('button,a,[role="button"]')].filter((e) => {
+              const r = e.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            }).map((e) => (e.innerText || '').trim()).filter(Boolean);
+            const hrefs = [...document.querySelectorAll('a')].map((a) => a.href).filter(Boolean);
+            return {
+              url: location.href,
+              text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 400),
+              btns,
+              hrefs,
+            };
+          }).catch(() => null);
+          if (!finalState) continue;
+          console.log(`[linkvertise] final +${i * 4}s ${finalState.text.slice(0, 160)}`);
+          if (finalState.url.includes('panel.switched.cloud')) {
+            reachedPanel = true;
+            break;
+          }
+          const action = finalState.btns.find((b) => /^(get link|open link|continue|access link|claim)$/i.test(b));
+          if (action) {
+            console.log(`[linkvertise] clicking final ${action}`);
+            await clickText(flow, new RegExp(`^${action}$`, 'i'));
+            await flow.waitForTimeout(7000);
+            continue;
+          }
+          const panelHref = finalState.hrefs.find((h) => h.includes('panel.switched.cloud'));
+          if (panelHref) {
+            console.log('[linkvertise] following panel href');
+            await flow.goto(panelHref, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+            await flow.waitForTimeout(5000);
+            continue;
+          }
+          await flow.waitForTimeout(4000);
+        }
       }
+
+      // Give the callback time to land before closing the flow tab.
+      await page.waitForTimeout(3000);
+      const panelTab = newestPage((p) => p.url().includes('panel.switched.cloud/tokens'));
+      if (panelTab) reachedPanel = true;
       closeExtraPages(new Set([page]));
       await page.waitForTimeout(2000);
       await ensureTokensPage();
