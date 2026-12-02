@@ -809,14 +809,20 @@ async function earnLinkvertise() {
 
       if (!reachedPanel) {
         console.log('[linkvertise] final handoff');
-        for (let i = 0; i < 15; i++) {
-          const panelTab = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud'));
-          if (panelTab) {
-            console.log(`[linkvertise] panel tab found: ${panelTab.url().slice(0, 100)}`);
-            reachedPanel = true;
-            break;
+        for (const p of context.pages()) {
+          if (p !== page && !p.isClosed() && p.url().startsWith(`${BASE}/tokens`) && !p.url().includes('/tokens/back/')) {
+            console.log(`[linkvertise] closing stale panel tab: ${p.url().slice(0, 100)}`);
+            await p.close().catch(() => {});
           }
+        }
+        for (let i = 0; i < 20; i++) {
           if (!flow || flow.isClosed()) {
+            const callback = newestPage((p) => p !== page && p.url().includes('/tokens/back/'));
+            if (callback) {
+              console.log(`[linkvertise] callback tab found: ${callback.url().slice(0, 100)}`);
+              reachedPanel = true;
+              break;
+            }
             const next = newestPage((p) => p.url().includes('linkvertise.com'));
             if (!next) {
               console.log('[linkvertise] no Linkvertise tab left.');
@@ -850,6 +856,13 @@ async function earnLinkvertise() {
             console.log(`[linkvertise] clicking final ${action}`);
             await clickText(flow, new RegExp(`^${action}$`, 'i'));
             await flow.waitForTimeout(7000);
+            const panelTab = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud'));
+            if (panelTab) {
+              console.log(`[linkvertise] panel tab after final click: ${panelTab.url().slice(0, 100)}`);
+              await panelTab.waitForTimeout(2500).catch(() => {});
+              reachedPanel = true;
+              break;
+            }
             continue;
           }
           const panelHref = finalState.hrefs.find((h) => h.includes('panel.switched.cloud'));
@@ -865,8 +878,8 @@ async function earnLinkvertise() {
 
       // Give the callback time to land before closing the flow tab.
       await page.waitForTimeout(3000);
-      const panelTab = newestPage((p) => p !== page && p.url().includes('panel.switched.cloud/tokens'));
-      if (panelTab) reachedPanel = true;
+      const callbackTab = newestPage((p) => p !== page && p.url().includes('/tokens/back/'));
+      if (callbackTab) reachedPanel = true;
       closeExtraPages(new Set([page]));
       await page.waitForTimeout(2000);
       await ensureTokensPage();
