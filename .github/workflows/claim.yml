@@ -43,12 +43,3 @@ jobs:
           SC_USERNAME: ${{ secrets.SC_USERNAME }}
           SC_PASSWORD: ${{ secrets.SC_PASSWORD }}
         run: xvfb-run -a -s "-screen 0 1440x900x24" node bot.mjs
-
-      - name: Upload debug artifacts on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: debug-${{ github.run_id }}
-          path: artifacts/
-          if-no-files-found: ignore
-          retention-days: 7

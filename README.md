@@ -31,7 +31,7 @@ Two runs per day cover the daily reset regardless of the account's timezone. Edi
 - The claim POST retries up to 3 times on `419` (CSRF refresh), `5xx`, and network errors, then verifies the card state.
 - If the session is lost mid-claim, the bot signs in again and retries once.
 - The run is idempotent, so a duplicate or delayed scheduled run is harmless.
-- Missing credentials fail before the browser starts. Failures upload a screenshot artifact for diagnosis.
+- Missing credentials fail before the browser starts. Failures save a screenshot on the runner and exit non-zero with a clear message; screenshots are not uploaded because the repository is public.
 
 ## Run locally
 
