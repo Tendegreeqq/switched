@@ -1,0 +1,54 @@
+name: Daily Cloud Token claim
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7 0 * * *'
+    - cron: '7 12 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: switched-token-claim
+  cancel-in-progress: false
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Ensure xvfb and a Chrome/Chromium binary
+        run: |
+          if ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          fi
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null; then
+            echo "No Chrome/Chromium binary found" >&2
+            exit 1
+          fi
+
+      - name: Claim daily tokens
+        env:
+          SC_USERNAME: ${{ secrets.SC_USERNAME }}
+          SC_PASSWORD: ${{ secrets.SC_PASSWORD }}
+        run: xvfb-run -a -s "-screen 0 1440x900x24" node bot.mjs
+
+      - name: Upload debug artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

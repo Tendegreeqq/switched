@@ -1,0 +1,13 @@
+{
+  "name": "switched-tokens-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Claims the daily Cloud Token streak on panel.switched.cloud",
+  "scripts": {
+    "start": "node bot.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.2"
+  }
+}
