@@ -1,0 +1,50 @@
+name: Repository keepalive
+
+# GitHub disables scheduled workflows on repositories that see no commits for
+# 60 days. Committing a fresh timestamp twice a month keeps them enabled.
+on:
+  schedule:
+    # 1st and 15th of every month, 03:17 UTC.
+    - cron: '17 3 1,15 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo-keepalive
+  cancel-in-progress: false
+
+jobs:
+  stamp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Refresh the README timestamp
+        run: |
+          set -euo pipefail
+          stamp="$(date -u +'%Y-%m-%d %H:%M UTC')"
+          if head -n 1 README.md | grep -q '^_Last updated:'; then
+            sed -i "1s|.*|_Last updated: ${stamp}_|" README.md
+          else
+            printf '_Last updated: %s_\n\n' "$stamp" > /tmp/readme.head
+            cat /tmp/readme.head README.md > /tmp/readme.new
+            mv /tmp/readme.new README.md
+          fi
+          echo "--- README head ---"
+          head -n 3 README.md
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add README.md
+          if git diff --cached --quiet; then
+            echo 'README timestamp already current; nothing to commit.'
+            exit 0
+          fi
+          git commit -m "chore: keepalive $(date -u +%Y-%m-%d)"
+          git push
