@@ -16,7 +16,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -42,5 +42,14 @@ jobs:
         env:
           SC_USERNAME: ${{ secrets.SC_USERNAME }}
           SC_PASSWORD: ${{ secrets.SC_PASSWORD }}
-          LINKVERTISE_WAIT_MIN: '65'
+          PROVIDERS: 'streak,adfocus,cuty,linkvertise,runtime'
+          # Linkvertise only offers a ~60 minute wait wall from a datacenter IP,
+          # so it stays disabled here. Run locally with LINKVERTISE_ENABLED=1.
+          LINKVERTISE_ENABLED: '0'
+          LINKVERTISE_WAIT_MIN: '0'
+          ADFOCUS_RETRIES: '2'
+          CUTY_RETRIES: '2'
+          # Cloud Tokens to convert into runtime at the end of the run
+          # (a number, or 'all' to spend the whole balance).
+          RUNTIME_TOKENS: '1'
         run: xvfb-run -a -s "-screen 0 1440x900x24" node bot.mjs
