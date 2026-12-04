@@ -26,10 +26,12 @@ jobs:
         run: |
           set -euo pipefail
           stamp="$(date -u +'%Y-%m-%d %H:%M UTC')"
-          if head -n 1 README.md | grep -q '^_Last updated:'; then
-            sed -i "1s|.*|_Last updated: ${stamp}_|" README.md
+          # Accepts both the Chinese marker and the older English one, so a
+          # partially-updated README never ends up with two timestamp lines.
+          if head -n 1 README.md | grep -qE '^_(Last updated|最后更新)'; then
+            sed -i "1s|.*|_最后更新：${stamp}_|" README.md
           else
-            printf '_Last updated: %s_\n\n' "$stamp" > /tmp/readme.head
+            printf '_最后更新：%s_\n\n' "$stamp" > /tmp/readme.head
             cat /tmp/readme.head README.md > /tmp/readme.new
             mv /tmp/readme.new README.md
           fi
