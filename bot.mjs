@@ -2,6 +2,56 @@ import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/* ------------------------------------------------------------------ */
+/* Shared helpers (each site body keeps its own copies so the two      */
+/* implementations stay independent and cannot shadow each other)      */
+/* ------------------------------------------------------------------ */
+
+const ARTIFACTS = 'artifacts';
+fs.mkdirSync(ARTIFACTS, { recursive: true });
+
+const USER = process.env.SC_USERNAME;
+const PASS = process.env.SC_PASSWORD;
+const HEADLESS = /^(1|true|yes|on)$/i.test(String(process.env.HEADLESS || '').trim());
+
+// A residential exit is the only reliable way past cuttty.com's Turnstile: the
+// widget rejects datacenter IPs most of the time.
+const SW_PROXY = process.env.SW_PROXY || process.env.PROXY || '';
+
+function proxyConfig(raw) {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    const port = u.port || (u.protocol === 'http:' ? '80' : '1080');
+    const cfg = { server: `${u.protocol}//${u.hostname}:${port}` };
+    if (u.username) {
+      cfg.username = decodeURIComponent(u.username);
+      cfg.password = decodeURIComponent(u.password || '');
+    }
+    return cfg;
+  } catch {
+    return { server: raw };
+  }
+}
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('No Chrome/Chromium binary found. Set CHROME_PATH.');
+}
+
+/* ------------------------------------------------------------------ */
+
+/* Site 1: panel.switched.cloud (Laravel + Filament, DOM driven) */
+async function runSwitched(page, context) {
 const BASE = 'https://panel.switched.cloud';
 const TOKENS_URL = `${BASE}/tokens`;
 const ARTIFACTS = 'artifacts';
@@ -34,6 +84,7 @@ const MAX_ADFOCUS = num(process.env.MAX_ADFOCUS, 4);
 const MAX_CUTY = num(process.env.MAX_CUTY, 2);
 const ADFOCUS_RETRIES = num(process.env.ADFOCUS_RETRIES, 2);
 const CUTY_RETRIES = num(process.env.CUTY_RETRIES, 1);
+const CUTY_BUDGET_MIN = num(process.env.CUTY_BUDGET_MIN, 6);
 const LINKVERTISE_WAIT_MIN = num(process.env.LINKVERTISE_WAIT_MIN, 0);
 const LINKVERTISE_TOTAL_MIN = num(process.env.LINKVERTISE_TOTAL_MIN, 20);
 
@@ -47,6 +98,27 @@ if (!USER || !PASS) {
 }
 
 fs.mkdirSync(ARTIFACTS, { recursive: true });
+
+// A residential exit is the only reliable way past cuttty.com's Turnstile: the
+// widget rejects datacenter IPs, and no amount of clicking changes that.
+const SW_PROXY = process.env.SW_PROXY || process.env.PROXY || '';
+
+function proxyConfig(raw) {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    const port = u.port || (u.protocol === 'http:' ? '80' : '1080');
+    const cfg = { server: `${u.protocol}//${u.hostname}:${port}` };
+    if (u.username) {
+      cfg.username = decodeURIComponent(u.username);
+      cfg.password = decodeURIComponent(u.password || '');
+    }
+    return cfg;
+  } catch {
+    return { server: raw };
+  }
+}
+
 
 function findChrome() {
   const candidates = [
@@ -72,27 +144,14 @@ function hostIs(url, host) {
 
 const startedAt = Date.now();
 
-const browser = await chromium.launch({
-  headless: false,
-  executablePath: findChrome(),
-  args: [
-    '--no-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-blink-features=AutomationControlled',
-    '--lang=en-US',
-  ],
-});
 
-const context = await browser.newContext({
-  viewport: { width: 1440, height: 900 },
-  locale: 'en-US',
+// The earn callback is the panel URL the ad sends you back to. Seeing it means
+// the provider registered the view; not seeing it means the ad never counted.
+let lastCallback = '';
+page.on('request', (request) => {
+  const url = request.url();
+  if (url.includes('/tokens/back/')) lastCallback = url;
 });
-
-await context.addInitScript(() => {
-  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-});
-
-const page = await context.newPage();
 
 async function screenshot(name, target = page) {
   await target.screenshot({ path: path.join(ARTIFACTS, name), fullPage: true }).catch(() => {});
@@ -124,6 +183,29 @@ async function turnstileToken(target = page) {
   return target.$eval('input[name="cf-turnstile-response"]', (el) => el.value).catch(() => '');
 }
 
+// cuty.io marks the container with data-captcha="unsolved" and flips it when the
+// check passes, so that attribute is a more reliable signal than the token.
+async function turnstileStatus(target = page) {
+  return target
+    .evaluate(() => {
+      const el = document.querySelector('.cf-turnstile, [data-sitekey]');
+      const input = document.querySelector('input[name="cf-turnstile-response"]');
+      let response = '';
+      try {
+        response = window.turnstile?.getResponse?.() || '';
+      } catch {}
+      return {
+        present: Boolean(el),
+        state: el ? el.getAttribute('data-captcha') || '' : '',
+        token: (input && input.value) || response || '',
+        rendered: el ? el.children.length > 0 && el.getBoundingClientRect().height > 20 : false,
+      };
+    })
+    .catch(() => ({ present: false, state: '', token: '', rendered: false }));
+}
+
+const turnstileSolvedState = (state) => /solved|valid|success/i.test(state || '');
+
 // The token is only exposed when the widget renders a hidden input. Some sites
 // drive it purely through a JS callback, so also watch the widget iframe.
 async function turnstileIframeSolved(target = page) {
@@ -135,9 +217,41 @@ async function turnstileIframeSolved(target = page) {
   return false;
 }
 
+// Cloudflare renders the checkbox inside a closed shadow root, so selectors never
+// reach it. Dispatching trusted input through CDP at the container's coordinates
+// is what actually passes (same trick as the vylo-era scripts). Focus emulation
+// keeps Cloudflare's visibility checks happy on a headless xvfb tab.
+const cdpSessions = new WeakMap();
+
+async function cdpFor(target) {
+  if (!target || typeof context.newCDPSession !== 'function') return null;
+  let session = cdpSessions.get(target);
+  if (session) return session;
+  session = await context.newCDPSession(target).catch(() => null);
+  if (!session) return null;
+  await session.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  cdpSessions.set(target, session);
+  return session;
+}
+
 async function humanClick(target, x, y) {
   const sx = Math.max(1, x - 40);
   const sy = Math.max(1, y - 20);
+  const cdp = await cdpFor(target);
+
+  if (cdp) {
+    const send = (type, extra = {}) =>
+      cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, ...extra }).catch(() => {});
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, button: 'none' }).catch(() => {});
+    await target.waitForTimeout(80);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }).catch(() => {});
+    await target.waitForTimeout(100);
+    await send('mousePressed');
+    await target.waitForTimeout(70);
+    await send('mouseReleased');
+    return;
+  }
+
   await target.mouse.move(sx, sy, { steps: 8 }).catch(() => {});
   await target.mouse.move(x, y, { steps: 12 }).catch(() => {});
   await target.mouse.down().catch(() => {});
@@ -151,10 +265,31 @@ async function humanClick(target, x, y) {
 // Every locator call here MUST pass a short timeout: the default 30s makes a
 // single probe take half a minute, and the challenge expires while we wait.
 async function passTurnstile(target = page, attempts = 4) {
-  let token = await turnstileToken(target);
-  if (token) return token;
+  let status = await turnstileStatus(target);
+  if (status.token) return status.token;
+  if (status.state && status.state !== 'unsolved') return '__solved__';
 
   for (let attempt = 0; attempt < attempts; attempt++) {
+    // Give a slow CDN time to actually paint the widget; an empty container
+    // swallows clicks without doing anything.
+    for (let i = 0; i < 20 && !status.rendered; i++) {
+      await target.waitForTimeout(1000);
+      status = await turnstileStatus(target);
+      if (status.token) return status.token;
+    }
+
+    // A widget that reported an error (blocked IP, expired challenge) never
+    // recovers on its own; reset it so the next click starts a fresh check.
+    if (status.state && !['unsolved', 'loading', 'interactive', 'solved', 'valid', 'success'].includes(status.state)) {
+      console.log(`Turnstile: state=${status.state}; resetting the widget.`);
+      await target.evaluate(() => {
+        try {
+          window.turnstile?.reset?.();
+        } catch {}
+      }).catch(() => {});
+      await target.waitForTimeout(2500);
+    }
+
     let clicked = false;
 
     // 1) Click the checkbox inside the Cloudflare frame when one is exposed.
@@ -185,25 +320,46 @@ async function passTurnstile(target = page, attempts = 4) {
         .catch(() => null);
       if (box) {
         const x = box.x + Math.min(25, box.width / 6);
-        const y = box.y + box.height / 2;
-        await humanClick(target, x, y);
-        console.log(`Turnstile attempt ${attempt + 1}: clicked widget area (${Math.round(x)}, ${Math.round(y)})`);
+        // The checkbox sits near the vertical centre on this widget; y+20 is a
+        // second chance for the shorter variants. Two clicks cost nothing.
+        const yCenter = box.y + box.height / 2;
+        await humanClick(target, x, yCenter);
+        console.log(`Turnstile attempt ${attempt + 1}: clicked widget centre (${Math.round(x)}, ${Math.round(yCenter)})`);
+        await target.waitForTimeout(2500);
+        let seen = await turnstileStatus(target);
+        if (!seen.token && !turnstileSolvedState(seen.state)) {
+          await humanClick(target, x, box.y + Math.min(20, box.height / 2));
+          console.log(`Turnstile attempt ${attempt + 1}: clicked widget top (${Math.round(x)}, ${Math.round(box.y + Math.min(20, box.height / 2))})`);
+        }
         clicked = true;
       } else {
         console.log(`Turnstile attempt ${attempt + 1}: widget not found at ${flat(target.url(), 90)}`);
       }
     }
 
-    for (let i = 0; i < 12; i++) {
-      await target.waitForTimeout(1500);
-      token = await turnstileToken(target);
-      if (token) return token;
-      if (await turnstileIframeSolved(target)) {
-        await target.waitForTimeout(1200);
-        token = await turnstileToken(target);
-        return token || '__solved__';
+    // 3) Last resort: hit the middle of the challenge iframe as well.
+    if (clicked) {
+      for (const frame of target.frames()) {
+        if (!/challenges\.cloudflare\.com/.test(frame.url())) continue;
+        const fb = await frame.locator('body').boundingBox({ timeout: 800 }).catch(() => null);
+        if (!fb || fb.width < 20 || fb.height < 10) continue;
+        await humanClick(target, fb.x + fb.width / 2, fb.y + fb.height / 2);
+        break;
       }
     }
+
+    for (let i = 0; i < 12; i++) {
+      await target.waitForTimeout(1500);
+      status = await turnstileStatus(target);
+      if (status.token) return status.token;
+      if (status.state && status.state !== 'unsolved') return '__solved__';
+      if (await turnstileIframeSolved(target)) {
+        await target.waitForTimeout(1200);
+        status = await turnstileStatus(target);
+        return status.token || '__solved__';
+      }
+    }
+    console.log(`Turnstile attempt ${attempt + 1}: no token (state=${status.state || 'n/a'})`);
   }
   return '';
 }
@@ -576,12 +732,14 @@ async function adfocusAttempt(name) {
     return 'error';
   }
 
+  lastCallback = '';
   await Promise.all([
     tab.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
     skip.click({ timeout: 10000 }).catch(() => {}),
   ]);
   await tab.waitForTimeout(2500);
   console.log(`[adfocus] back at: ${flat(tab.url(), 110)}`);
+  console.log(`[adfocus] callback: ${lastCallback ? flat(lastCallback, 100) : 'not seen'}`);
 
   if (tab !== page) await tab.close().catch(() => {});
   closeExtraPages(new Set([page]));
@@ -592,6 +750,7 @@ async function earnAdfocus() {
   const name = 'AdFoc.us';
   let awarded = 0;
   let attempts = 0;
+  let misses = 0;
   const maxAttempts = MAX_ADFOCUS + Math.max(0, ADFOCUS_RETRIES);
 
   while (attempts < maxAttempts) {
@@ -611,17 +770,28 @@ async function earnAdfocus() {
 
     attempts++;
     const outcome = await adfocusAttempt(name);
-    // Verify even on a failed step: the ad may have completed server-side.
-    const after = await verifyProvider(name, before);
+    // Credit can land 10-20s late, so widen the window instead of assuming a
+    // missing row means the link failed.
+    const after = await verifyProvider(name, before, 6, 4000);
 
     if (after) {
       awarded++;
+      misses = 0;
       console.log(`[adfocus] awarded ${after.done}/${after.total || '?'}.`);
+      // Space links out; rapid repeats stop counting on the provider side.
+      await page.waitForTimeout(6000);
     } else if (outcome === 'error') {
+      misses++;
       if (attempts >= maxAttempts) break;
       console.log('[adfocus] link failed; retrying with a fresh one.');
     } else {
-      console.log('[adfocus] completion not reflected; retrying with a fresh link.');
+      misses++;
+      console.log(`[adfocus] completion not reflected (misses=${misses}); retrying with a fresh link.`);
+      // Two silent misses in a row means this IP is no longer being credited.
+      if (misses >= 2) {
+        console.log('[adfocus] two links in a row did not credit; stopping this provider.');
+        break;
+      }
     }
   }
 
@@ -642,17 +812,18 @@ async function cutyPageState(tab) {
       .filter(visible)
       .map((el) => ({
         text: ((el.innerText || el.value || '').replace(/\s+/g, ' ').trim() || '').slice(0, 40),
-        disabled:
-          el.disabled === true ||
-          el.getAttribute('aria-disabled') === 'true' ||
-          /\bdisabled\b/.test(String(el.className)),
+        // Only trust the real disabled flag: class-based guesses produced false
+        // positives on cuty's utility classes and blocked clickable buttons.
+        disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true',
         href: el.tagName === 'A' ? el.href : '',
       }))
       .filter((b) => b.text || b.href);
     const input = document.querySelector('input[name="cf-turnstile-response"]');
+    const widget = document.querySelector('.cf-turnstile, [data-sitekey]');
     return {
       url: location.href,
-      turnstile: Boolean(document.querySelector('.cf-turnstile, [data-sitekey], input[name="cf-turnstile-response"]')),
+      turnstile: Boolean(widget || input),
+      captcha: widget ? widget.getAttribute('data-captcha') || '' : '',
       token: input ? input.value : '',
       buttons,
       text: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300),
@@ -676,8 +847,10 @@ async function earnCutyOnce() {
   const clicks = new Map();
   const turnstileTries = new Map();
   const deadline = Date.now() + 6 * 60000;
+  let captchaBlocked = false;
   let lastUrl = '';
   let stuck = 0;
+  let waitRounds = 0;
 
   for (let step = 0; step < 30; step++) {
     if (Date.now() > deadline) {
@@ -724,20 +897,46 @@ async function earnCutyOnce() {
       continue;
     }
 
-    if (state.turnstile && !state.token) {
+    // cuty flips data-captcha when the check passes, and only then enables the
+    // "I am not a robot" button, so the token input alone is not enough.
+    const captchaSolved = /solved|valid|success/i.test(state.captcha || '');
+    if (state.turnstile && !state.token && !captchaSolved) {
       const tried = turnstileTries.get(state.url) || 0;
-      if (tried < 2) {
+      if (tried < 3) {
         turnstileTries.set(state.url, tried + 1);
         const solved = await passTurnstile(tab, 3);
-        console.log(`[cuty] turnstile: ${solved ? 'passed' : 'failed'}`);
+        console.log(`[cuty] turnstile: ${solved ? 'passed' : 'failed'} (data-captcha=${state.captcha || 'n/a'})`);
         if (solved) {
           await tab.waitForTimeout(1000);
           continue;
         }
         await screenshot('cuty-turnstile-failed.png', tab);
+        // A parallel/reloaded page starts a fresh challenge; a stale one never recovers.
+        if (tried === 1) {
+          console.log('[cuty] reloading to get a fresh challenge.');
+          await tab.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+          await tab.waitForTimeout(3000);
+        }
       } else {
-        console.log('[cuty] turnstile still unsolved; trying the buttons anyway.');
+        console.log(`[cuty] turnstile still unsolved (data-captcha=${state.captcha || 'n/a'}); giving up on this link.`);
+        captchaBlocked = true;
+        break;
       }
+    }
+
+    // After the captcha cuty shows a countdown ("Please wait 8 Seconds"). That
+    // is progress, not a dead end, but the text lingers, so cap how long we
+    // honour it and fall through to the buttons afterwards.
+    const waiting =
+      waitRounds < 12 &&
+      (/please wait|waiting for|being prepared|preparing/i.test(state.text) ||
+        state.buttons.some((b) => /^(please wait|waiting)$/i.test(b.text)));
+    if (waiting) {
+      waitRounds++;
+      stuck = 0;
+      console.log(`[cuty] waiting for the countdown (${waitRounds}/12).`);
+      await tab.waitForTimeout(2000);
+      continue;
     }
 
     const action = state.buttons.find(
@@ -745,6 +944,15 @@ async function earnCutyOnce() {
         !b.disabled &&
         /^(go|get link|continue|open|click here|proceed|next|verify|i am not a robot|i'?m not a robot)\b/i.test(b.text),
     );
+
+    // The captcha gate is still closed: clicking the disabled button does
+    // nothing, so stop instead of spinning for another five minutes.
+    const gate = state.buttons.find((b) => b.disabled && /robot|verify/i.test(b.text));
+    if (!action && gate) {
+      console.log(`[cuty] "${gate.text}" still disabled (data-captcha=${state.captcha || 'n/a'}); stopping.`);
+      captchaBlocked = true;
+      break;
+    }
 
     if (action) {
       const key = `${state.url}|${action.text}`;
@@ -755,11 +963,16 @@ async function earnCutyOnce() {
       } else {
         clicks.set(key, count + 1);
         console.log(`[cuty] clicking "${action.text}"`);
+        stuck = 0;
+        waitRounds = 0;
         await clickByText(tab, action.text);
         await tab.waitForLoadState('domcontentloaded').catch(() => {});
         await tab.waitForTimeout(2200);
         continue;
       }
+    } else {
+      stuck++;
+      console.log(`[cuty] no actionable button. Buttons: ${JSON.stringify(state.buttons.slice(0, 8))}`);
     }
 
     if (stuck >= 3) {
@@ -796,16 +1009,22 @@ async function earnCutyOnce() {
   }
 
   await screenshot('cuty-final.png', tab);
-  return 'not-credited';
+  return captchaBlocked ? 'captcha' : 'not-credited';
 }
 
 async function earnCuty() {
   const name = 'Cuty';
   let awarded = 0;
   let attempts = 0;
+  let captchaMisses = 0;
   const maxAttempts = MAX_CUTY + Math.max(0, CUTY_RETRIES);
+  const budgetEnd = Date.now() + CUTY_BUDGET_MIN * 60000;
 
   while (attempts < maxAttempts) {
+    if (Date.now() > budgetEnd) {
+      console.log(`[cuty] ${CUTY_BUDGET_MIN}m budget used up; stopping.`);
+      break;
+    }
     await ensureTokensPage();
     const before = await readProvider(name);
     if (!before) {
@@ -828,6 +1047,15 @@ async function earnCuty() {
     if (after) {
       awarded++;
       console.log(`[cuty] awarded ${after.done}/${after.total || '?'}.`);
+    } else if (outcome === 'captcha') {
+      // The widget is intermittent: a fresh link gets a fresh challenge, but do
+      // not burn the whole daily quota on it.
+      captchaMisses++;
+      console.log(`[cuty] captcha not passed (${captchaMisses}/2).`);
+      if (captchaMisses >= 2) {
+        console.log('[cuty] captcha keeps failing; stopping this provider.');
+        break;
+      }
     } else {
       console.log(`[cuty] not credited (${outcome}).`);
       if (outcome === 'error' && attempts >= 2) break;
@@ -1400,6 +1628,990 @@ try {
 } finally {
   console.log(`SUMMARY ${JSON.stringify(results)}`);
   console.log(`Elapsed: ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
-  await browser.close().catch(() => {});
-  process.exit(exitCode);
 }
+
+  return exitCode;
+}
+
+/* Site 2: panel.plugged.host (Calagopus SPA, API driven) */
+async function runPlugged(page, context) {
+const BASE = 'https://panel.plugged.host';
+const TOKENS_URL = `${BASE}/account/tokens`;
+const AUTH_HOST = 'accounts.zaleris.com';
+const ARTIFACTS = 'artifacts';
+
+const flat = (v, n = 160) => (v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+const flag = (v, d = false) => {
+  if (v === undefined || v === null || v === '') return d;
+  return /^(1|true|yes|on)$/i.test(String(v).trim());
+};
+const num = (v, d) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+};
+const hostOf = (u) => {
+  try {
+    return new URL(u).hostname;
+  } catch {
+    return '';
+  }
+};
+
+const USER = process.env.SC_USERNAME;
+const PASS = process.env.SC_PASSWORD;
+const HEADLESS = flag(process.env.HEADLESS, false);
+
+const ENABLED = (process.env.PROVIDERS || 'streak,adfocus,cuty,linkvertise')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const LINKVERTISE_ENABLED = flag(process.env.LINKVERTISE_ENABLED, false);
+const MAX_ADFOCUS = num(process.env.MAX_ADFOCUS, 4);
+const MAX_CUTY = num(process.env.MAX_CUTY, 2);
+const MAX_LINKVERTISE = num(process.env.MAX_LINKVERTISE, 10);
+const RETRIES = num(process.env.RETRIES, 2);
+const PROVIDER_BUDGET_MIN = num(process.env.PROVIDER_BUDGET_MIN, 8);
+
+if (!USER || !PASS) {
+  console.error('ERROR: SC_USERNAME and SC_PASSWORD are required.');
+  process.exit(1);
+}
+
+fs.mkdirSync(ARTIFACTS, { recursive: true });
+
+// A residential exit is the only reliable way past cuttty.com's Turnstile: the
+// widget rejects datacenter IPs, and no amount of clicking changes that.
+const SW_PROXY = process.env.SW_PROXY || process.env.PROXY || '';
+
+function proxyConfig(raw) {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    const port = u.port || (u.protocol === 'http:' ? '80' : '1080');
+    const cfg = { server: `${u.protocol}//${u.hostname}:${port}` };
+    if (u.username) {
+      cfg.username = decodeURIComponent(u.username);
+      cfg.password = decodeURIComponent(u.password || '');
+    }
+    return cfg;
+  } catch {
+    return { server: raw };
+  }
+}
+
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('No Chrome/Chromium binary found. Set CHROME_PATH.');
+}
+
+const startedAt = Date.now();
+
+
+async function screenshot(name, target = page) {
+  await target.screenshot({ path: path.join(ARTIFACTS, name), fullPage: false }).catch(() => {});
+}
+
+/* ------------------------------------------------------------------ */
+/* Panel API (the SPA authenticates with a cookie, so fetch reuses it) */
+/* ------------------------------------------------------------------ */
+
+async function api(pathname, { method = 'GET', body } = {}) {
+  return page.evaluate(
+    async ({ pathname, method, body }) => {
+      const response = await fetch(pathname, {
+        method,
+        credentials: 'include',
+        headers: {
+          accept: 'application/json',
+          ...(body ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const text = await response.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {}
+      return { status: response.status, json, text: text.slice(0, 300) };
+    },
+    { pathname, method, body },
+  );
+}
+
+async function readTokens() {
+  // The earn flow drives the main tab to the ad page, so come back first.
+  if (hostOf(page.url()) !== hostOf(TOKENS_URL)) await ensureTokensPage();
+  const res = await api('/api/client/account/tokens');
+  if (res.status !== 200 || !res.json?.tokens) {
+    throw new Error(`GET /api/client/account/tokens -> HTTP ${res.status} ${res.text}`);
+  }
+  return res.json.tokens;
+}
+
+/* ------------------------------------------------------------------ */
+/* Turnstile                                                          */
+/* ------------------------------------------------------------------ */
+
+// Cloudflare renders the checkbox inside a closed shadow root, so selectors never
+// reach it. Dispatching trusted input through CDP at the container's coordinates
+// is what actually passes (same trick as the vylo-era scripts). Focus emulation
+// keeps Cloudflare's visibility checks happy on a headless xvfb tab.
+const cdpSessions = new WeakMap();
+
+async function cdpFor(target) {
+  if (!target || typeof context.newCDPSession !== 'function') return null;
+  let session = cdpSessions.get(target);
+  if (session) return session;
+  session = await context.newCDPSession(target).catch(() => null);
+  if (!session) return null;
+  await session.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  cdpSessions.set(target, session);
+  return session;
+}
+
+async function humanClick(target, x, y) {
+  const sx = Math.max(1, x - 40);
+  const sy = Math.max(1, y - 20);
+  const cdp = await cdpFor(target);
+
+  if (cdp) {
+    const send = (type, extra = {}) =>
+      cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, ...extra }).catch(() => {});
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, button: 'none' }).catch(() => {});
+    await target.waitForTimeout(80);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }).catch(() => {});
+    await target.waitForTimeout(100);
+    await send('mousePressed');
+    await target.waitForTimeout(70);
+    await send('mouseReleased');
+    return;
+  }
+
+  await target.mouse.move(sx, sy, { steps: 8 }).catch(() => {});
+  await target.mouse.move(x, y, { steps: 12 }).catch(() => {});
+  await target.mouse.down().catch(() => {});
+  await target.waitForTimeout(60);
+  await target.mouse.up().catch(() => {});
+}
+
+const turnstileToken = (t) => t.$eval('input[name="cf-turnstile-response"]', (e) => e.value).catch(() => '');
+
+// cuty.io marks its container with data-captcha="unsolved" and flips it when the
+// check passes, so that attribute is a better signal than the hidden input.
+async function turnstileStatus(t) {
+  return t
+    .evaluate(() => {
+      const el = document.querySelector('.cf-turnstile, [data-sitekey]');
+      const input = document.querySelector('input[name="cf-turnstile-response"]');
+      let response = '';
+      try {
+        response = window.turnstile?.getResponse?.() || '';
+      } catch {}
+      return {
+        state: el ? el.getAttribute('data-captcha') || '' : '',
+        token: (input && input.value) || response || '',
+      };
+    })
+    .catch(() => ({ state: '', token: '' }));
+}
+
+// The Cloudflare script is slow on some links: api.js 302 -> 200 -> challenge
+// can take 18s, so wait until the widget has content and height before clicking.
+async function waitTurnstileRendered(t, timeout = 45000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const ok = await t
+      .evaluate(() => {
+        const el = document.querySelector('.cf-turnstile, [data-sitekey]');
+        if (!el) return false;
+        return el.children.length > 0 && el.getBoundingClientRect().height > 20;
+      })
+      .catch(() => false);
+    if (ok) return true;
+    await t.waitForTimeout(1000);
+  }
+  return false;
+}
+
+async function passTurnstile(t, rounds = 4) {
+  let status = await turnstileStatus(t);
+  if (status.token) return status.token;
+  if (/solved|valid|success/i.test(status.state)) return '__solved__';
+
+  for (let round = 0; round < rounds; round++) {
+    if (!(await waitTurnstileRendered(t))) {
+      console.log(`  turnstile r${round + 1}: widget never rendered`);
+      continue;
+    }
+    if (status.state && !/unsolved|loading|interactive|solved|valid|success/i.test(status.state)) {
+      console.log(`  turnstile r${round + 1}: state=${status.state}; resetting`);
+      await t.evaluate(() => {
+        try {
+          window.turnstile?.reset?.();
+        } catch {}
+      }).catch(() => {});
+      await t.waitForTimeout(2500);
+    }
+
+    let clicked = false;
+    for (const frame of t.frames()) {
+      if (!/challenges\.cloudflare\.com/.test(frame.url())) continue;
+      for (const sel of ['label.cb-lb', '.cb-lb', '#challenge-stage', 'input[type="checkbox"]']) {
+        const box = await frame.locator(sel).first().boundingBox({ timeout: 1200 }).catch(() => null);
+        if (!box || box.width < 4 || box.height < 4) continue;
+        await humanClick(t, box.x + box.width / 2, box.y + box.height / 2);
+        console.log(`  turnstile r${round + 1}: iframe ${sel}`);
+        clicked = true;
+        break;
+      }
+      if (clicked) break;
+    }
+    if (!clicked) {
+      const box = await t.locator('.cf-turnstile, [data-sitekey]').first().boundingBox({ timeout: 2000 }).catch(() => null);
+      if (box && box.height > 20) {
+        const x = box.x + Math.min(25, box.width / 6);
+        // The checkbox sits near the vertical centre; y+20 is a second chance for
+        // the shorter widget variants. Two clicks cost nothing.
+        const yCenter = box.y + box.height / 2;
+        await humanClick(t, x, yCenter);
+        console.log(`  turnstile r${round + 1}: container centre (${Math.round(x)}, ${Math.round(yCenter)})`);
+        await t.waitForTimeout(2500);
+        const seen = await turnstileStatus(t);
+        if (!seen.token && !/solved|valid|success/i.test(seen.state || '')) {
+          await humanClick(t, x, box.y + 20);
+          console.log(`  turnstile r${round + 1}: container top (${Math.round(x)}, ${Math.round(box.y + 20)})`);
+        }
+      }
+    }
+    for (let i = 0; i < 14; i++) {
+      await t.waitForTimeout(1500);
+      status = await turnstileStatus(t);
+      if (status.token) return status.token;
+      if (/solved|valid|success/i.test(status.state)) return '__solved__';
+    }
+    console.log(`  turnstile r${round + 1}: no token (state=${status.state || 'n/a'})`);
+  }
+  return '';
+}
+
+/* ------------------------------------------------------------------ */
+/* Login (Zaleris SSO)                                                */
+/* ------------------------------------------------------------------ */
+
+async function submitLogin() {
+  await page.locator('#login').waitFor({ state: 'visible', timeout: 25000 }).catch(() => {});
+  if (!(await page.locator('#login').count())) return false;
+
+  await page.fill('#login', USER);
+  await page.fill('#password', PASS);
+  await page.check('#remember').catch(() => {});
+  await page.waitForTimeout(1000);
+
+  const token = await passTurnstile(page);
+  console.log('Turnstile:', token ? 'passed' : 'failed');
+  if (!token) {
+    await screenshot('turnstile-failed.png');
+    return false;
+  }
+
+  const submit = page.locator('button[type="submit"]').first();
+  const button = (await submit.count()) ? submit : page.locator('button:has-text("Sign in")').first();
+  await Promise.all([
+    page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
+    button.click({ timeout: 15000 }).catch(() => {}),
+  ]);
+  await page.waitForTimeout(3000);
+  return true;
+}
+
+async function login() {
+  await page.goto(TOKENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
+  for (let i = 0; i < 150; i++) {
+    const host = hostOf(page.url());
+
+    if (host === AUTH_HOST) {
+      if (await page.locator('#login').count().catch(() => 0)) {
+        console.log('Login page reached; signing in.');
+        const ok = await submitLogin();
+        if (!ok) {
+          await screenshot('login-failed.png');
+          throw new Error('Sign-in failed (captcha or form).');
+        }
+        console.log('Submitted; waiting for the panel.');
+      }
+      await page.waitForTimeout(1000);
+      continue;
+    }
+
+    if (host === BASE.replace('https://', '')) {
+      const account = await api('/api/client/account').catch(() => null);
+      if (account && account.status === 200) {
+        console.log(`Logged in as ${account.json?.user?.username || 'unknown'}.`);
+        return;
+      }
+    }
+    await page.waitForTimeout(1000);
+  }
+
+  await screenshot('login-timeout.png');
+  throw new Error(`Login did not complete (at ${page.url()}).`);
+}
+
+async function ensureTokensPage() {
+  if (hostOf(page.url()) !== BASE.replace('https://', '') || !page.url().includes('/account/tokens')) {
+    await page.goto(TOKENS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(3000);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Ads                                                                */
+/* ------------------------------------------------------------------ */
+
+function closeExtraPages(keep = new Set([page])) {
+  let closed = 0;
+  for (const p of context.pages()) {
+    if (p.isClosed() || keep.has(p)) continue;
+    console.log(`  closing tab: ${flat(p.url(), 100)}`);
+    p.close().catch(() => {});
+    closed++;
+  }
+  if (closed) console.log(`Closed ${closed} extra tab(s).`);
+}
+
+async function clickText(target, regex) {
+  return target
+    .evaluate(({ source, flags }) => {
+      const rx = new RegExp(source, flags);
+      const els = [...document.querySelectorAll('button,a,[role="submit"],[role="button"],input[type="submit"]')].filter((e) => {
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const el = els.find((e) => rx.test(((e.innerText || e.value || '') + '').replace(/\s+/g, ' ').trim()));
+      if (!el) return false;
+      el.click();
+      return true;
+    }, { source: regex.source, flags: regex.flags });
+}
+
+const escapeRx = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const clickByText = (t, text) => clickText(t, new RegExp(`^${escapeRx(text)}$`, 'i'));
+
+async function openAd(url) {
+  const before = new Set(context.pages());
+  const navigate = page
+    .goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 })
+    .then(() => null)
+    .catch(() => null);
+  const popup = await Promise.race([
+    context.waitForEvent('page', { timeout: 12000 }).catch(() => null),
+    navigate,
+  ]);
+  await page.waitForTimeout(1500);
+
+  const fresh = context.pages().filter((p) => !p.isClosed() && !before.has(p));
+  if (fresh.length) return fresh[fresh.length - 1];
+  if (popup && !popup.isClosed()) return popup;
+  return page;
+}
+
+async function completeAdfocus(tab) {
+  console.log(`[adfocus] ad page: ${flat(tab.url(), 110)}`);
+  const skip = tab.locator('#showSkip a.skip').first();
+
+  let visible = await skip.isVisible().catch(() => false);
+  if (!visible) {
+    const deadline = Date.now() + 45000;
+    while (!visible && Date.now() < deadline) {
+      await tab.waitForTimeout(1000);
+      visible = await skip.isVisible().catch(() => false);
+    }
+  }
+  if (!visible) {
+    console.log('[adfocus] skip link late; reloading once.');
+    await tab.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    const deadline = Date.now() + 40000;
+    while (!visible && Date.now() < deadline) {
+      await tab.waitForTimeout(1000);
+      visible = await skip.isVisible().catch(() => false);
+    }
+  }
+  if (!visible) {
+    await screenshot('adfocus-skip-missing.png', tab);
+    console.log('[adfocus] skip link never appeared.');
+    return false;
+  }
+
+  await Promise.all([
+    tab.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
+    skip.click({ timeout: 10000 }).catch(() => {}),
+  ]);
+  await tab.waitForTimeout(3000);
+  console.log(`[adfocus] back at: ${flat(tab.url(), 110)}`);
+  return true;
+}
+
+async function adState(tab) {
+  return tab
+    .evaluate(() => {
+      const visible = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const buttons = [...document.querySelectorAll('button, a, [role="button"], input[type="submit"]')]
+        .filter(visible)
+        .map((el) => ({
+          text: ((el.innerText || el.value || '').replace(/\s+/g, ' ').trim() || '').slice(0, 40),
+          // Only trust the real disabled flag: class-based guesses produced false
+          // positives on cuty's utility classes and blocked clickable buttons.
+          disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true',
+          href: el.tagName === 'A' ? el.href : '',
+        }))
+        .filter((b) => b.text || b.href);
+      const input = document.querySelector('input[name="cf-turnstile-response"]');
+      const widget = document.querySelector('.cf-turnstile, [data-sitekey]');
+      return {
+        url: location.href,
+        turnstile: Boolean(widget || input),
+        captcha: widget ? widget.getAttribute('data-captcha') || '' : '',
+        token: input ? input.value : '',
+        buttons,
+        text: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300),
+      };
+    })
+    .catch(() => null);
+}
+
+async function completeCuty(tab) {
+  console.log(`[cuty] link opened: ${flat(tab.url(), 120)}`);
+  const clicks = new Map();
+  const turnstileTries = new Map();
+  const deadline = Date.now() + 6 * 60000;
+  let current = tab;
+  let lastUrl = '';
+  let stuck = 0;
+  let waitRounds = 0;
+  let captchaBlocked = false;
+
+  for (let step = 0; step < 30; step++) {
+    if (Date.now() > deadline) {
+      console.log('[cuty] time budget used up.');
+      break;
+    }
+    if (current.isClosed()) {
+      const next = context.pages().filter((p) => !p.isClosed() && p !== page);
+      if (next.length) {
+        current = next[next.length - 1];
+        lastUrl = '';
+        console.log(`[cuty] adopting tab: ${flat(current.url(), 100)}`);
+        continue;
+      }
+      console.log('[cuty] ad tab closed itself.');
+      break;
+    }
+
+    const state = await adState(current);
+    if (!state) {
+      await current.waitForTimeout(1000);
+      continue;
+    }
+
+    if (state.url !== lastUrl) {
+      lastUrl = state.url;
+      stuck = 0;
+      console.log(`[cuty] page ${step + 1}: ${flat(state.url, 120)}`);
+      console.log(`[cuty] text: ${flat(state.text, 160)}`);
+    }
+
+    if (state.url.includes('panel.plugged.host')) {
+      console.log('[cuty] back on the panel.');
+      return true;
+    }
+
+    const panelLink = state.buttons.find((b) => b.href && b.href.includes('panel.plugged.host'));
+    if (panelLink) {
+      console.log(`[cuty] following panel link: ${flat(panelLink.href, 110)}`);
+      await current.goto(panelLink.href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await current.waitForTimeout(2500);
+      continue;
+    }
+
+    // cuty flips data-captcha when the check passes, and only then enables the
+    // "I am not a robot" button, so the token input alone is not enough.
+    const captchaSolved = /solved|valid|success/i.test(state.captcha || '');
+    if (state.turnstile && !state.token && !captchaSolved) {
+      const tried = turnstileTries.get(state.url) || 0;
+      if (tried < 3) {
+        turnstileTries.set(state.url, tried + 1);
+        const solved = await passTurnstile(current, 3);
+        console.log(`[cuty] turnstile: ${solved ? 'passed' : 'failed'} (data-captcha=${state.captcha || 'n/a'})`);
+        if (solved) {
+          await current.waitForTimeout(1000);
+          continue;
+        }
+        await screenshot('cuty-turnstile-failed.png', current);
+        if (tried === 1) {
+          console.log('[cuty] reloading to get a fresh challenge.');
+          await current.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+          await current.waitForTimeout(3000);
+        }
+      } else {
+        console.log(`[cuty] turnstile still unsolved (data-captcha=${state.captcha || 'n/a'}); giving up on this link.`);
+        captchaBlocked = true;
+        break;
+      }
+    }
+
+    // After the captcha cuty shows a countdown ("Please wait 8 Seconds"). That
+    // is progress, not a dead end, but the text lingers, so cap how long we
+    // honour it and fall through to the buttons afterwards.
+    const waiting =
+      waitRounds < 12 &&
+      (/please wait|waiting for|being prepared|preparing/i.test(state.text) ||
+        state.buttons.some((b) => /^(please wait|waiting)$/i.test(b.text)));
+    if (waiting) {
+      waitRounds++;
+      stuck = 0;
+      console.log(`[cuty] waiting for the countdown (${waitRounds}/12).`);
+      await current.waitForTimeout(2000);
+      continue;
+    }
+
+    const action = state.buttons.find(
+      (b) =>
+        !b.disabled &&
+        /^(go|get link|continue|open|click here|proceed|next|verify|i am not a robot|i'?m not a robot)\b/i.test(b.text),
+    );
+
+    // The captcha gate is still closed: clicking a disabled button does nothing,
+    // so stop instead of spinning for another five minutes.
+    const gate = state.buttons.find((b) => b.disabled && /robot|verify/i.test(b.text));
+    if (!action && gate) {
+      console.log(`[cuty] "${gate.text}" still disabled (data-captcha=${state.captcha || 'n/a'}); stopping.`);
+      captchaBlocked = true;
+      break;
+    }
+
+    if (action) {
+      const key = `${state.url}|${action.text}`;
+      const count = clicks.get(key) || 0;
+      if (count >= 3) {
+        stuck++;
+        console.log(`[cuty] "${action.text}" clicked ${count}x without progress.`);
+      } else {
+        clicks.set(key, count + 1);
+        console.log(`[cuty] clicking "${action.text}"`);
+        stuck = 0;
+        waitRounds = 0;
+        await clickByText(current, action.text);
+        await current.waitForLoadState('domcontentloaded').catch(() => {});
+        await current.waitForTimeout(2200);
+        continue;
+      }
+    } else {
+      stuck++;
+      console.log(`[cuty] no actionable button. Buttons: ${JSON.stringify(state.buttons.slice(0, 8))}`);
+    }
+
+    if (stuck >= 3) {
+      console.log(`[cuty] ladder stopped advancing. Buttons: ${JSON.stringify(state.buttons.slice(0, 10))}`);
+      break;
+    }
+    await current.waitForTimeout(1200);
+  }
+
+  const hrefs = await current
+    .evaluate(() => [...document.querySelectorAll('a[href]')].map((a) => a.href))
+    .catch(() => []);
+  const panelHref = hrefs.find((h) => h.includes('panel.plugged.host'));
+  if (panelHref) {
+    console.log(`[cuty] fallback panel link: ${flat(panelHref, 110)}`);
+    await current.goto(panelHref, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await current.waitForTimeout(2500);
+  }
+  if (!current.isClosed() && current.url().includes('panel.plugged.host')) return true;
+  await screenshot('cuty-final.png', current);
+  return captchaBlocked ? 'captcha' : false;
+}
+
+async function completeLinkvertise(tab) {
+  // link-to.net redirects into the access page, so wait for either the plan
+  // list or the "Get Access" button instead of assuming we landed there.
+  let ready = false;
+  for (let i = 0; i < 40 && !ready; i++) {
+    ready = await tab
+      .evaluate(
+        () =>
+          Boolean(document.querySelector('lv-membership-plan-option .membership-plan-option')) ||
+          [...document.querySelectorAll('button,a')].some((e) => /^get access$/i.test((e.innerText || '').trim())),
+      )
+      .catch(() => false);
+    if (!ready) await tab.waitForTimeout(1000);
+  }
+  console.log(`[linkvertise] access page: ${flat(tab.url(), 110)}`);
+
+  let plans = await tab
+    .evaluate(() =>
+      [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].map((e) =>
+        (e.innerText || '').replace(/\s+/g, ' ').trim(),
+      ),
+    )
+    .catch(() => []);
+
+  if (!plans.length) {
+    const access = await clickText(tab, /^get access$/i);
+    console.log(`[linkvertise] get access clicked: ${access}`);
+    await tab.waitForTimeout(6000);
+    plans = await tab
+      .evaluate(() =>
+        [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].map((e) =>
+          (e.innerText || '').replace(/\s+/g, ' ').trim(),
+        ),
+      )
+      .catch(() => []);
+  }
+  console.log(`[linkvertise] plans: ${JSON.stringify(plans)}`);
+
+  if (!plans.some((p) => /watch ads/i.test(p))) {
+    console.log('[linkvertise] no Watch Ads offer; skipping this link (and the rest).');
+    return false;
+  }
+
+  await tab.evaluate(() => {
+    const el = [...document.querySelectorAll('lv-membership-plan-option .membership-plan-option')].find((e) =>
+      /watch ads/i.test(e.innerText),
+    );
+    el?.click();
+  });
+  await tab.waitForTimeout(800);
+  await tab.evaluate(() => document.querySelector('[data-testid="action-wall-continue-action-btn"]')?.click());
+  await tab.waitForTimeout(5000);
+
+  for (let adNumber = 1; adNumber <= 3; adNumber++) {
+    console.log(`[linkvertise] ad ${adNumber}/3`);
+    for (let i = 0; i < 30; i++) {
+      if (await clickText(tab, /^learn more$/i)) break;
+      await tab.waitForTimeout(1000);
+    }
+    const start = Date.now();
+    let advanced = false;
+    while (Date.now() - start < 130000) {
+      await tab.waitForTimeout(4000);
+      if (tab.isClosed()) break;
+      const state = await tab
+        .evaluate(() => ({
+          url: location.href,
+          text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 400),
+          btns: [...document.querySelectorAll('button,a')]
+            .filter((e) => {
+              const r = e.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            })
+            .map((e) => (e.innerText || '').trim())
+            .filter(Boolean),
+        }))
+        .catch(() => null);
+      if (!state) continue;
+      if (state.url.includes('panel.plugged.host')) return true;
+      const getLink = state.btns.find((b) => /^(get link|open link|claim|open here)$/i.test(b));
+      console.log(`[linkvertise] +${Math.round((Date.now() - start) / 1000)}s ${flat(state.text, 150)}`);
+      if (getLink) {
+        console.log(`[linkvertise] clicking ${getLink}`);
+        await clickByText(tab, getLink);
+        await tab.waitForTimeout(6000);
+        advanced = true;
+        break;
+      }
+      if (state.btns.some((b) => /^continue$/i.test(b)) && /\/3/.test(state.text)) {
+        console.log('[linkvertise] clicking Continue');
+        await clickText(tab, /^continue$/i);
+        await tab.waitForTimeout(6000);
+        advanced = true;
+        break;
+      }
+    }
+    if (!advanced) {
+      console.log('[linkvertise] ad did not advance.');
+      return false;
+    }
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Providers                                                          */
+/* ------------------------------------------------------------------ */
+
+const PROVIDER_STEPS = {
+  adfocus: completeAdfocus,
+  cuty: completeCuty,
+  linkvertise: completeLinkvertise,
+};
+
+const PROVIDER_LIMITS = {
+  adfocus: MAX_ADFOCUS,
+  cuty: MAX_CUTY,
+  linkvertise: MAX_LINKVERTISE,
+};
+
+async function claimStreak() {
+  const before = await readTokens();
+  if (!before?.streak) {
+    console.log('[streak] no streak card; skipping.');
+    return 'no-card';
+  }
+  console.log(`[streak] day ${before.streak.day} · reward ${before.streak.reward} · claimable ${before.streak.claimable}`);
+  if (!before.streak.claimable) {
+    console.log('[streak] already claimed today.');
+    return 'already-claimed';
+  }
+
+  const res = await api('/api/client/account/tokens/streak', { method: 'POST' });
+  console.log(`[streak] POST /tokens/streak -> HTTP ${res.status} ${res.text.slice(0, 120)}`);
+
+  for (let i = 0; i < 4; i++) {
+    await page.waitForTimeout(1500);
+    const after = await readTokens();
+    if (after?.streak && !after.streak.claimable) {
+      console.log(`[streak] claimed: day ${after.streak.day}, balance ${after.tokens} (+${after.token_fraction} saved).`);
+      return 'claimed';
+    }
+  }
+  console.log('[streak] claim not reflected.');
+  return 'not-credited';
+}
+
+async function earnProvider(key) {
+  const step = PROVIDER_STEPS[key];
+  if (!step) {
+    console.log(`[${key}] no handler; skipping.`);
+    return 0;
+  }
+  const limit = PROVIDER_LIMITS[key] ?? 0;
+  let awarded = 0;
+  let attempts = 0;
+  let captchaMisses = 0;
+  const maxAttempts = limit + Math.max(0, RETRIES);
+  const budgetEnd = Date.now() + PROVIDER_BUDGET_MIN * 60000;
+
+  while (attempts < maxAttempts) {
+    if (Date.now() > budgetEnd) {
+      console.log(`[${key}] ${PROVIDER_BUDGET_MIN}m budget used up; stopping.`);
+      break;
+    }
+    const state = await readTokens();
+    const info = state.providers?.find((p) => p.provider === key);
+    if (!info) {
+      console.log(`[${key}] provider not enabled on this panel; skipping.`);
+      break;
+    }
+    const remaining = Math.min(limit, info.daily_cap) - info.granted_today;
+    console.log(
+      `[${key}] attempt ${attempts + 1}/${maxAttempts}: ${info.granted_today}/${Math.min(limit, info.daily_cap)} today, reward ${info.next_reward}`,
+    );
+    if (remaining <= 0) {
+      console.log(`[${key}] daily quota reached.`);
+      break;
+    }
+
+    attempts++;
+    let url;
+    if (key === 'linkvertise') {
+      // The panel builds the link-to.net URL client-side from linkvertise.js,
+      // so take the anchor it already rendered instead of calling /earn.
+      await ensureTokensPage();
+      await page.waitForTimeout(2000);
+      url = await page
+        .evaluate(() => {
+          const a = [...document.querySelectorAll('a[href]')].find((x) => /link-to\.net|linkvertise\.com/.test(x.href));
+          return a ? a.href : '';
+        })
+        .catch(() => '');
+      if (!url) {
+        console.log('[linkvertise] no Linkvertise anchor on the page; skipping.');
+        break;
+      }
+      console.log(`[linkvertise] link: ${flat(url, 110)}`);
+    } else {
+      const earn = await api('/api/client/account/tokens/earn', { method: 'POST', body: { provider: key } });
+      if (earn.status !== 200 || !earn.json?.earn?.url) {
+        console.log(`[${key}] POST /tokens/earn -> HTTP ${earn.status} ${earn.text}`);
+        break;
+      }
+      url = earn.json.earn.url;
+      console.log(`[${key}] earn url: ${flat(url, 110)}`);
+    }
+
+    await ensureTokensPage();
+    let tab;
+    try {
+      tab = await openAd(url);
+      const done = await step(tab);
+      console.log(`[${key}] ad flow ${done ? 'finished' : 'did not finish'}`);
+      if (done === 'captcha') {
+        // The widget is intermittent: try one fresh link, then stop.
+        captchaMisses++;
+        console.log(`[${key}] captcha not passed (${captchaMisses}/2).`);
+        if (tab && tab !== page && !tab.isClosed()) await tab.close().catch(() => {});
+        closeExtraPages(new Set([page]));
+        await ensureTokensPage().catch(() => {});
+        if (captchaMisses >= 2) {
+          console.log(`[${key}] captcha keeps failing; stopping this provider.`);
+          break;
+        }
+        continue;
+      }
+    } catch (error) {
+      console.log(`[${key}] ad flow failed: ${error.message.split('\n')[0]}`);
+    }
+
+    if (tab && tab !== page && !tab.isClosed()) await tab.close().catch(() => {});
+    closeExtraPages(new Set([page]));
+    await ensureTokensPage();
+
+    let credited = false;
+    for (let i = 0; i < 4; i++) {
+      await page.waitForTimeout(i === 0 ? 1500 : 2500);
+      const after = await readTokens();
+      const row = after.providers?.find((p) => p.provider === key);
+      if (row && row.granted_today > info.granted_today) {
+        console.log(`[${key}] credited: ${row.granted_today}/${row.daily_cap}, balance ${after.tokens}.`);
+        credited = true;
+        break;
+      }
+      if (i === 3) console.log(`[${key}] not credited (still ${row ? row.granted_today : '?'}/${row ? row.daily_cap : '?'}).`);
+    }
+    if (credited) awarded++;
+  }
+
+  return awarded;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                               */
+/* ------------------------------------------------------------------ */
+
+let exitCode = 0;
+const results = {};
+
+try {
+  await login();
+  await ensureTokensPage();
+
+  if (ENABLED.includes('streak')) {
+    results.streak = await claimStreak();
+    console.log(`RESULT streak: ${results.streak}`);
+  }
+
+  for (const key of ['adfocus', 'cuty', 'linkvertise']) {
+    if (!ENABLED.includes(key)) continue;
+    if (key === 'linkvertise' && !LINKVERTISE_ENABLED) {
+      console.log(`RESULT ${key}: skipped (set LINKVERTISE_ENABLED=1 to enable)`);
+      results[key] = 'skipped';
+      continue;
+    }
+    results[key] = await earnProvider(key);
+    console.log(`RESULT ${key}: ${results[key]} awarded`);
+  }
+
+  const final = await readTokens();
+  console.log(
+    `FINAL balance: ${final.tokens} tokens (+${final.token_fraction} saved)` +
+      (final.streak ? ` | streak day ${final.streak.day}${final.streak.claimable ? ' (claimable)' : ''}` : ''),
+  );
+  for (const p of final.providers || []) {
+    console.log(`  ${p.provider}: ${p.granted_today}/${p.daily_cap} today`);
+  }
+} catch (error) {
+  exitCode = 1;
+  console.error(`ERROR: ${error.message}`);
+  await screenshot('failure.png');
+} finally {
+  console.log(`SUMMARY ${JSON.stringify(results)}`);
+  console.log(`Elapsed: ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+}
+
+  return exitCode;
+}
+
+/* ------------------------------------------------------------------ */
+/* Entry point: one command, one scheduled task, both panels           */
+/* ------------------------------------------------------------------ */
+
+const SITES = (process.env.SITES || 'switched,plugged')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+const RUNNERS = { switched: runSwitched, plugged: runPlugged };
+
+async function runSite(name) {
+  const runner = RUNNERS[name];
+  if (!runner) {
+    console.log(`unknown site "${name}" (expected switched or plugged)`);
+    return 1;
+  }
+
+  const browser = await chromium.launch({
+    proxy: proxyConfig(SW_PROXY),
+    headless: HEADLESS,
+    executablePath: findChrome(),
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+      '--lang=en-US',
+    ],
+  });
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US' });
+    await context.addInitScript(() => {
+      Object.defineProperty(window.navigator, 'webdriver', { get: () => undefined });
+    });
+    const page = await context.newPage();
+    const code = await runner(page, context);
+    return Number.isFinite(code) ? code : 0;
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+const startedAll = Date.now();
+let exitCode = 0;
+const siteResults = {};
+
+if (!USER || !PASS) {
+  console.error('ERROR: SC_USERNAME and SC_PASSWORD are required.');
+  process.exit(1);
+}
+
+for (const site of SITES) {
+  console.log(`\n========== ${site} ==========`);
+  const started = Date.now();
+  try {
+    const code = await runSite(site);
+    siteResults[site] = code === 0 ? 'ok' : `exit ${code}`;
+    if (code !== 0) exitCode = 1;
+  } catch (error) {
+    console.log(`[${site}] run failed: ${error.message.split('\n')[0]}`);
+    siteResults[site] = 'error';
+    exitCode = 1;
+  }
+  console.log(`[${site}] took ${((Date.now() - started) / 1000).toFixed(1)}s`);
+}
+
+console.log(`\nALL SITES: ${JSON.stringify(siteResults)}`);
+console.log(`Total elapsed: ${((Date.now() - startedAll) / 1000).toFixed(1)}s`);
+process.exit(exitCode);
