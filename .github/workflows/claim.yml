@@ -45,6 +45,9 @@ jobs:
           # Both panels live in one script; set SITES to only run one of them.
           SITES: 'switched,plugged'
           PROVIDERS: 'streak,adfocus,cuty,linkvertise,runtime'
+          # cuttty.com's Turnstile almost never passes from a datacenter IP, so
+          # Cuty is opt-in. Set to '1' to try it anyway (costs a few minutes).
+          CUTY_ENABLED: '0'
           # Linkvertise only offers a ~60 minute wait wall from a datacenter IP,
           # so it stays disabled here. Run locally with LINKVERTISE_ENABLED=1.
           LINKVERTISE_ENABLED: '0'
