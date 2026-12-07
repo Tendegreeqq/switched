@@ -18,6 +18,10 @@ const HEADLESS = /^(1|true|yes|on)$/i.test(String(process.env.HEADLESS || '').tr
 // widget rejects datacenter IPs most of the time.
 const SW_PROXY = process.env.SW_PROXY || process.env.PROXY || '';
 
+// cuttty.com's Turnstile is the one gate that keeps failing on datacenter
+// IPs, so Cuty is opt-in instead of on by default.
+const CUTY_ENABLED = /^(1|true|yes|on)$/i.test(String(process.env.CUTY_ENABLED || '').trim());
+
 function proxyConfig(raw) {
   if (!raw) return undefined;
   try {
@@ -78,6 +82,12 @@ const ENABLED = (process.env.PROVIDERS || 'streak,adfocus,cuty,runtime')
   .split(',')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
+
+if (!CUTY_ENABLED) {
+  const cutyIndex = ENABLED.indexOf('cuty');
+  if (cutyIndex !== -1) ENABLED.splice(cutyIndex, 1);
+  console.log('cuty: skipped by default (set CUTY_ENABLED=1 to enable)');
+}
 
 const MAX_LINKVERTISE = num(process.env.MAX_LINKVERTISE, 10);
 const MAX_ADFOCUS = num(process.env.MAX_ADFOCUS, 4);
@@ -1665,6 +1675,12 @@ const ENABLED = (process.env.PROVIDERS || 'streak,adfocus,cuty,linkvertise')
   .split(',')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
+
+if (!CUTY_ENABLED) {
+  const cutyIndex = ENABLED.indexOf('cuty');
+  if (cutyIndex !== -1) ENABLED.splice(cutyIndex, 1);
+  console.log('cuty: skipped by default (set CUTY_ENABLED=1 to enable)');
+}
 const LINKVERTISE_ENABLED = flag(process.env.LINKVERTISE_ENABLED, false);
 const MAX_ADFOCUS = num(process.env.MAX_ADFOCUS, 4);
 const MAX_CUTY = num(process.env.MAX_CUTY, 2);
