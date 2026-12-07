@@ -42,6 +42,8 @@ jobs:
         env:
           SC_USERNAME: ${{ secrets.SC_USERNAME }}
           SC_PASSWORD: ${{ secrets.SC_PASSWORD }}
+          # Both panels live in one script; set SITES to only run one of them.
+          SITES: 'switched,plugged'
           PROVIDERS: 'streak,adfocus,cuty,linkvertise,runtime'
           # Linkvertise only offers a ~60 minute wait wall from a datacenter IP,
           # so it stays disabled here. Run locally with LINKVERTISE_ENABLED=1.
